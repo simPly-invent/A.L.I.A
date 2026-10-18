@@ -31,6 +31,7 @@ from schemas.tools.limits import (
     CHAT_ANSWER_CHARS,
     CHAT_HISTORY_CHARS,
     CHAT_MAX_CHECKS,
+    CHAT_STALL_STEPS,
     CHARS_PER_TOKEN,
     CHECK_REQUEST_CHARS,
     EXIT_MARGIN_SECONDS,
@@ -46,6 +47,22 @@ from .agent_loop import AgentLoop, compact_manual, truncate_history
 from .display_func import show_check, show_step
 
 MAX_ACTION_CHARS = 60
+WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
+WRITES_IN_CODE = re.compile(
+    r"""\bopen\([^)]*['"][wax]b?\+?['"]|\.write_(?:text|bytes)\("""
+    r"""|\bmkdir\b|\bcp\s|\bmv\s|\btouch\s"""
+    r"""|(?<![\d&])>{1,2}\s*(?!/dev/null)[\w./]""")
+STALL_MESSAGE = (
+    "\n[You ran {steps} steps in a row without changing any file. Stop "
+    "exploring: write the next file now, or answer the user with what "
+    "blocks you.]"
+)
+
+
+def changes_files(code: str, calls: list[str]) -> bool:
+    """True when a step wrote, edited or deleted something."""
+    return (any(call.startswith(WRITE_TOOLS) for call in calls)
+            or WRITES_IN_CODE.search(code) is not None)
 
 
 def answer_text(text: str) -> str | None:
@@ -164,6 +181,7 @@ class ChatSession(AgentLoop):
         used_in = used_out = 0
         ran_code = False
         checks = 0
+        idle_steps = 0
         try:
             for step in range(1, self.conf.max_iterations + 1):
                 result, step_in, step_out, _, _ = self.ask_model(
@@ -175,8 +193,14 @@ class ChatSession(AgentLoop):
                 if answer is None:
                     code, observation, answer = self.execute(result.text)
                     show_step(step, code, observation)
-                    actions += tool_calls(code, self.tool_names)
+                    calls = tool_calls(code, self.tool_names)
+                    actions += calls
                     ran_code = ran_code or bool(code)
+                    idle_steps = (0 if changes_files(code, calls)
+                                  else idle_steps + 1)
+                    if idle_steps >= CHAT_STALL_STEPS:
+                        observation += STALL_MESSAGE.format(steps=idle_steps)
+                        idle_steps = 0
                 if answer is not None:
                     if answer.lstrip().startswith(VERIFIED):
                         answer = answer.lstrip()[len(VERIFIED):].strip()

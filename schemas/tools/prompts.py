@@ -38,6 +38,17 @@ Answer: <your answer, markdown allowed>
 
 Rules:
 - You only see what you print(). Print every tool result you rely on.
+- Stay inside the project: never explore the rest of the computer (home \
+directory, trash, other projects, hidden config folders) unless the user \
+asks you to.
+- If the request or its spec mentions something the project does not \
+contain (a provided package, data files), do not search the disk for it: \
+code against the interface the spec documents, and tell the user what is \
+missing.
+- For a big task (a whole project from a subject): read the subject once, \
+entirely, with read_file (PDFs included), and keep its requirements in a \
+Python variable. Then write the files one by one, one file per step, and \
+check everything at the end. Every step must move the work forward.
 - Read a file before editing it. edit_file(filepath, old_str, new_str): \
 old_str must match exactly once, copy it from what read_file printed.
 - Change only what the user asked for, then say in your answer what you \

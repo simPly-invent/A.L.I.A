@@ -229,6 +229,32 @@ class MCPServerWorkspace:
             )))
         return "\n".join(chunks)
 
+    def _read_pdf(self, path: Path) -> str:
+        """Text of a PDF, extracted with ``pdftotext``."""
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Error: File {self._relative(path)} not found."
+            )
+        try:
+            proc = subprocess.run(
+                ["pdftotext", str(path), "-"],
+                capture_output=True, timeout=self.timeout_timer, check=False,
+            )
+        except FileNotFoundError:
+            raise ValueError(
+                "Error: pdftotext is not installed (package poppler-utils)."
+            ) from None
+        except subprocess.TimeoutExpired:
+            raise ValueError(
+                f"Error: {self._relative(path)}: pdftotext timed out."
+            ) from None
+        if proc.returncode != 0:
+            raise ValueError(
+                f"Error: {self._relative(path)}: "
+                f"{proc.stderr.decode(errors='replace').strip()}"
+            )
+        return proc.stdout.decode("utf-8", errors="replace")
+
     def _write_text(self, path: Path, content: str) -> str:
         """Write `content`, then flag a Python syntax error if any."""
         self._remember(path)
@@ -303,6 +329,9 @@ class MCPServerWorkspace:
         ) -> str:
             """Read a file's content with line numbers, ``cat -n``-style.
 
+            PDF files are converted to text first. A long file comes back
+            truncated: read the rest with start_line / end_line.
+
             Args:
                 filepath: Path to the file, relative to the project root.
                 start_line: First line to include (1-based).
@@ -313,7 +342,10 @@ class MCPServerWorkspace:
                 or an error message.
             """
             try:
-                lines = self._read_text(self._resolve(filepath)).splitlines()
+                path = self._resolve(filepath)
+                text = (self._read_pdf(path) if path.suffix.lower() == ".pdf"
+                        else self._read_text(path))
+                lines = text.splitlines()
             except (OSError, ValueError) as e:
                 return str(e)
             start = max(start_line, 1)
