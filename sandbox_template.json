@@ -5,7 +5,6 @@
   "max_open_files": 256,
   "max_processes": 4096,
   "allowed_directories": [
-    "/testbed",
     "/tmp/agent"
   ],
   "authorized_imports": [

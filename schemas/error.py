@@ -5,10 +5,6 @@ class AgentLoopError(Exception):
     """Base class of every AgentLoop error."""
 
 
-class SigStopError(AgentLoopError):
-    """Raised on Ctrl-C, after the backup is saved."""
-
-
 class NoModelAvailableError(AgentLoopError):
     """Raised when every fallback model has failed."""
 
@@ -63,16 +59,4 @@ class MaxIterationsError(AgentLoopError):
                    f"({max_iterations})")
         if last_error is not None:
             message += f", last error -> {last_error}"
-        super().__init__(message)
-
-
-class ConsecutiveErrorsError(AgentLoopError):
-    """Raised after too many consecutive errors."""
-
-    def __init__(self, count: int, last_error: str | None = None) -> None:
-        self.count = count
-        self.last_error = last_error
-        message = f"{count} erreurs consecutives"
-        if last_error is not None:
-            message += f", last one -> {last_error}"
         super().__init__(message)

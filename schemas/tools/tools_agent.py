@@ -4,6 +4,7 @@ import ast
 import json
 import keyword
 import os
+import re
 from typing import Any, NamedTuple
 
 from ..extracted_code import ExtractedCode
@@ -14,6 +15,14 @@ NO_FALLBACK = os.environ.get("NO_FALLBACK", "") not in ("", "0")
 
 PYTHON_FENCE_LANGS = {
     "", "python", "py", "python3", "py3", "ipython", "tool_code"}
+# Tool names some models (gpt-oss, ...) use for "run this Python code".
+PYTHON_TOOL_NAMES = {"python", "ipython", "code", "execute", "run_python",
+                     "execute_python", "code_interpreter"}
+PYTHON_TOOL_ARGS = ("code", "script", "source", "input")
+TOOL_CALL_MARKERS = ("<tool_call>", "<invoke", "<function", "Action Input:",
+                     "```")
+RAW_ARGUMENTS = re.compile(
+    r'"arguments"\s*:\s*(.*?)\s*\}?\s*(?:</tool_call>|$)', re.S)
 
 
 def create_newcontext(current_context: str, original_prompt: str,
@@ -69,8 +78,26 @@ def find_named_tag(text: str, tag: str, pos: int) -> tuple[str, int] | None:
     return None
 
 
+def python_tool_code(name: str, args: Any) -> str | None:
+    """Code of a call to a generic "python" tool, or None."""
+    if name.rsplit(".", 1)[-1] not in PYTHON_TOOL_NAMES:
+        return None
+    if isinstance(args, dict):
+        args = next((args[key] for key in PYTHON_TOOL_ARGS if key in args),
+                    None)
+    return args if isinstance(args, str) and args.strip() else None
+
+
+def looks_like_tool_call(text: str) -> bool:
+    """True when `text` tries to call a tool or run code, even badly."""
+    return any(marker in text for marker in TOOL_CALL_MARKERS)
+
+
 def to_python_call(name: str, args: Any = None) -> str:
     """Turn a tool call into Python that prints its result."""
+    code = python_tool_code(name, args)
+    if code is not None:
+        return code
     name = name.rsplit(".", 1)[-1]
     if not name.isidentifier() or keyword.iskeyword(name):
         raise ValueError(f"invalid tool name: {name!r}")
@@ -249,6 +276,9 @@ def extract_hermes_call(text: str) -> ExtractedCode | None:
         try:
             obj, _ = decoder.raw_decode(text, json_start)
         except ValueError:
+            raw = RAW_ARGUMENTS.search(text, pos)
+            if raw and is_valid_python(raw.group(1)):
+                calls.append(raw.group(1))
             continue
         call = tool_call_from_json(obj)
         if call is None:

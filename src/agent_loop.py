@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 
@@ -12,34 +11,24 @@ from llm import TokenRotator, make_llm, spec_for_model
 from schemas import (
     STOP_SEQUENCES,
     AgentLoopConf,
-    AgentLoopError,
-    ConsecutiveErrorsError,
     ExecutionResult,
     MaxInputTokensError,
-    MaxIterationsError,
     MaxOutputTokensError,
     MaxWallTimeError,
     NoModelAvailableError,
-    OutputParameter,
-    SigStopError,
-    SolutionOutput,
-    StepMetrics,
     create_newcontext,
     extract_code,
 )
 from schemas.llm_result import LLMResult
 from schemas.tools.limits import (
     WAIT_SECONDS,
-    BACKUP_DIR,
-    BACKUP_FILE,
     CHARS_PER_TOKEN,
     INTACT_TURNS,
     LAST_CALL_STEPS,
     LAST_CALL_TOKEN_RATIO,
     BUDGET_MARGIN,
-    EXIT_MARGIN_SECONDS,
+    MAX_RETRY_AFTER_SECONDS,
     MAX_WAITS,
-    MAX_CONSECUTIVE_ERRORS,
     MAX_LIMITS_CHARS,
     MAX_LIST_CHARS,
     MAX_OBS_CHARS,
@@ -56,7 +45,6 @@ from schemas.tools.tools_agent import (
 )
 
 from .display_func import (
-    show_error,
     show_key_rotation,
     show_llm_debug,
     show_pause,
@@ -72,49 +60,6 @@ LAST_CALL_MESSAGE = (
     "[Budget almost spent: {left} step(s) left. If your answer is ready, "
     "submit it now with final_answer(...).]"
 )
-
-
-def save_backup(state: dict, messages: list[dict],
-                steps: list[StepMetrics]) -> None:
-    """Save counters, history and steps so an interrupted run can resume."""
-    BACKUP_DIR.mkdir(exist_ok=True)
-    with open(BACKUP_FILE, "w") as file:
-        json.dump(
-            {
-                **state,
-                "messages": messages,
-                "steps": [step.model_dump(mode="json") for step in steps],
-            },
-            file,
-            indent=2,
-        )
-
-
-def clear_backup() -> None:
-    """Delete the backup file."""
-    BACKUP_FILE.unlink(missing_ok=True)
-
-
-def load_backup(task_id: str) -> dict | None:
-    """Return the saved state if it belongs to `task_id`, else None."""
-    if not BACKUP_FILE.exists() or BACKUP_FILE.stat().st_size == 0:
-        return None
-    try:
-        with open(BACKUP_FILE) as file:
-            state = json.load(file)
-        if state.get("task_id") != task_id:
-            return None
-        messages = state.get("messages") or []
-        if messages and messages[-1]["role"] == "assistant":
-            messages.pop()
-        state["messages"] = messages
-        state["steps"] = [StepMetrics.model_validate(step)
-                          for step in state.get("steps", [])]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        show_error(f"{BACKUP_FILE}: unreadable backup, starting over "
-                   f"({type(error).__name__}: {error})")
-        return None
-    return state
 
 
 def shorten_lists(text: str, max_chars: int = MAX_LIST_CHARS) -> str:
@@ -200,6 +145,46 @@ def format_observation(result: ExecutionResult) -> str:
     return "\n".join(parts) or "(no output: use print() to see values)"
 
 
+RETRY_IN = re.compile(r"try again in (?:(\d+)m(?!s))?(?:([\d.]+)s|([\d.]+)ms)")
+RETRY_DELAY = re.compile(r'"retryDelay":\s*"([\d.]+)s"')
+LIMIT_KIND = re.compile(r"on ([\w ]+\((\w+)\)): Limit (\d+), Used (\d+), "
+                        r"Requested (\d+)")
+ORGANIZATION = re.compile(r"organization `([^`]+)`")
+
+
+def retry_after(response: httpx.Response) -> float | None:
+    """Seconds the provider asks to wait before retrying, if it says."""
+    try:
+        return float(response.headers.get("retry-after", ""))
+    except ValueError:
+        pass
+    text = response.text
+    if match := RETRY_IN.search(text):
+        minutes, seconds, millis = match.groups()
+        return (int(minutes or 0) * 60 + float(seconds or 0)
+                + float(millis or 0) / 1000)
+    if match := RETRY_DELAY.search(text):
+        return float(match.group(1))
+    return None
+
+
+def rate_limit_detail(response: httpx.Response) -> str:
+    """Which limit a 429 hit, e.g. ``TPM 5800+3000/6000 org_01ab``."""
+    parts = []
+    if match := LIMIT_KIND.search(response.text):
+        _, kind, limit, used, requested = match.groups()
+        parts.append(f"{kind} {used}+{requested}/{limit}")
+    if match := ORGANIZATION.search(response.text):
+        parts.append(match.group(1))
+    return " ".join(parts)
+
+
+def request_too_large(response: httpx.Response) -> bool:
+    """True when the request alone exceeds the per-minute limit."""
+    match = LIMIT_KIND.search(response.text)
+    return match is not None and int(match.group(5)) > int(match.group(3))
+
+
 def provider_name(model: str) -> str | None:
     """Name of the provider serving `model`, or None if it is unknown."""
     try:
@@ -209,7 +194,7 @@ def provider_name(model: str) -> str | None:
 
 
 class AgentLoop:
-    """Runs the agent loop on one task and returns a SolutionOutput."""
+    """Model calls, key rotation, fallbacks and budgets of the agent."""
 
     def __init__(self, conf: AgentLoopConf) -> None:
         self.conf = conf
@@ -247,13 +232,25 @@ class AgentLoop:
         """Seconds left before the deadline, output margin included."""
         return self.deadline_at - time.monotonic()
 
-    def handle_unavailable(self, status: int | str) -> None:
+    def handle_unavailable(self, status: int | str,
+                           response: httpx.Response | None = None) -> None:
         """Try the next key, then wait or switch model; raise when stuck."""
         model = self.conf.model_name
         key_env = self.conf.llm.api_key_env
 
         if status == 429 and self.rotator.next_key(key_env):
-            show_key_rotation(*self.rotator.position(key_env), model, status)
+            detail = rate_limit_detail(response) if response else ""
+            show_key_rotation(*self.rotator.position(key_env), model, status,
+                              detail)
+            return
+
+        delay = retry_after(response) if response is not None else None
+        if (status == 429 and delay is not None
+                and delay <= MAX_RETRY_AFTER_SECONDS
+                and self.waits < MAX_WAITS and self.time_left() > delay):
+            self.waits += 1
+            show_wait(status, delay, model, "Retry-After")
+            time.sleep(delay)
             return
 
         if NO_FALLBACK and self.waits < MAX_WAITS:
@@ -306,12 +303,14 @@ class AgentLoop:
                     continue
                 self.handover = False
                 self.paused = False
+                self.rotator.settle(self.conf.llm.api_key_env)
                 self.context += result.text
                 return result, step_in, step_out, retries, elapsed_ms
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
-                if status == 413 and self.shrink_request(error.response,
-                                                         view):
+                too_large = status == 413 or (
+                    status == 429 and request_too_large(error.response))
+                if too_large and self.shrink_request(error.response, view):
                     view = self.build_view(step, messages, used_in + step_in)
                     retries += 1
                     continue
@@ -319,7 +318,7 @@ class AgentLoop:
                     raise
                 if status != 503:
                     retries += 1
-                self.handle_unavailable(status)
+                self.handle_unavailable(status, error.response)
             except httpx.RequestError:
                 retries += 1
                 self.check_budget(start, used_in + step_in,
@@ -354,153 +353,6 @@ class AgentLoop:
         if extracted.note:
             output = f"[extraction: {extracted.note}]\n{output}"
         return extracted.code, output, final_answer
-
-    def backup_state(self, task_id: str, used_in: int, used_out: int) -> dict:
-        return {
-            "total_input_tokens": used_in,
-            "total_output_token": used_out,
-            "total_request": self.total_requests,
-            "current_context": self.context,
-            "previous_model": self.conf.model_name,
-            "task_id": task_id,
-        }
-
-    def run(
-            self,
-            task_id: str,
-            benchmark: str,
-            user_prompt: str,
-            resume: bool = True,
-    ) -> SolutionOutput:
-        """Loop until final_answer() or a limit; resume=False ignores backups.
-        """
-        start = time.monotonic()
-        deadline = float("inf")
-        if self.conf.max_wall_time_seconds is not None:
-            deadline = start + self.conf.max_wall_time_seconds
-        if self.conf.deadline is not None:
-            deadline = min(deadline, self.conf.deadline)
-        self.deadline_at = deadline - EXIT_MARGIN_SECONDS
-
-        messages: list[dict] = [{"role": "user", "content": user_prompt}]
-        self.task = user_prompt
-        self.system_prompt = self.conf.system_prompt
-        manual = self.conf.sandbox.get_manual()
-        if manual:
-            self.system_prompt += "\n\n" + compact_manual(manual)
-
-        steps: list[StepMetrics] = []
-        last_error: str | None = None
-        consecutive_errors = 0
-
-        self.context = ""
-        self.handover = False
-        used_in = used_out = self.total_requests = 0
-        previous_model: str | None = None
-        backup = load_backup(task_id) if resume else None
-        if backup:
-            used_in = backup.get("total_input_tokens", 0)
-            used_out = backup.get("total_output_token", 0)
-            self.total_requests = backup.get("total_request", 0)
-            previous_model = backup.get("previous_model")
-            if backup["messages"]:
-                messages, steps = backup["messages"], backup["steps"]
-                self.context = backup.get("current_context", "")
-                self.handover = True
-
-        self.exhausted = []
-        self.paused = False
-        self.rotator = TokenRotator()
-        if previous_model:
-            self.switch_model(previous_model)
-        self.fallback_models = [] if NO_FALLBACK else [
-            model for model in AUTHORIZED_LLM
-            if model != self.conf.model_name]
-
-        def output(success: bool, solution: str, iterations: int,
-                   message: str | None) -> SolutionOutput:
-            return self.build_output(OutputParameter(
-                task_id=task_id,
-                benchmark=benchmark,
-                success=success,
-                solution=solution,
-                iterations=iterations,
-                total_requests=self.total_requests,
-                total_input_tokens=used_in,
-                total_output_tokens=used_out,
-                start=start,
-                steps=steps,
-                message=message,
-            ))
-
-        try:
-            for step in range(len(steps) + 1, self.conf.max_iterations + 1):
-                try:
-                    result, step_in, step_out, retries, elapsed_ms = (
-                        self.ask_model(step, messages, start, used_in,
-                                       used_out))
-                    used_in += step_in
-                    used_out += step_out
-                    messages.append(
-                        {"role": "assistant", "content": result.text})
-                    code, observation, final_answer = self.execute(
-                        result.text)
-                    messages.append({
-                        "role": "user",
-                        "content": f"Observation:\n{observation}",
-                    })
-                    steps.append(StepMetrics(
-                        step=step,
-                        input_tokens=step_in,
-                        output_tokens=step_out,
-                        request_time_ms=elapsed_ms,
-                        api_url=result.api_url or self.conf.api_url,
-                        model_name=result.model_name or self.conf.model_name,
-                        llm_output=result.text,
-                        sandbox_input=code,
-                        sandbox_output=observation,
-                        retries=retries,
-                    ))
-                    if final_answer is not None:
-                        clear_backup()
-                        return output(True, final_answer, step, None)
-                    consecutive_errors = 0
-                    self.check_budget(start, used_in, used_out)
-                except httpx.HTTPStatusError as error:
-                    status = error.response.status_code
-                    detail = error.response.text[:300]
-                    show_error(f"HTTP Error: {status} "
-                               f"{error.response.reason_phrase} "
-                               f"{self.conf.model_name} : {detail}")
-                    last_error = f"HTTPStatusError: {status} {detail}"
-                    if status != 503:
-                        consecutive_errors += 1
-                    self.check_budget(start, used_in, used_out)
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                        raise ConsecutiveErrorsError(consecutive_errors,
-                                                     last_error)
-                except AgentLoopError:
-                    raise
-                except KeyboardInterrupt:
-                    save_backup(self.backup_state(task_id, used_in, used_out),
-                                messages, steps)
-                    raise SigStopError(
-                        "CTRL+C detected, stopping the agent loop.")
-                except Exception as error:
-                    save_backup(self.backup_state(task_id, used_in, used_out),
-                                messages, steps)
-                    show_error(f"Error: {error}")
-                    last_error = f"{type(error).__name__}: {error}"
-                    consecutive_errors += 1
-                    self.check_budget(start, used_in, used_out)
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                        raise ConsecutiveErrorsError(consecutive_errors,
-                                                     last_error)
-            raise MaxIterationsError(self.conf.max_iterations, last_error)
-        except SigStopError:
-            raise
-        except AgentLoopError as error:
-            return output(False, "", len(steps), str(error))
 
     def build_view(self, step: int, messages: list[dict],
                    used_in: int) -> list[dict]:
@@ -551,11 +403,16 @@ class AgentLoop:
             return MAX_TOKENS_PER_REQUEST
         return max(1, min(MAX_TOKENS_PER_REQUEST, limit - used_out))
 
+    def truncated_view(self, messages: list[dict],
+                       last_iter: int) -> list[dict]:
+        """History sent to the model, keeping `last_iter` turns intact."""
+        return truncate_history(messages, last_iter=last_iter)
+
     def fit_view(self, messages: list[dict], used_in: int) -> list[dict]:
         """Largest truncated history that fits the input budget and cap."""
         limit = self.conf.max_input_tokens
         for last_iter in range(INTACT_TURNS, 0, -1):
-            view = truncate_history(messages, last_iter=last_iter)
+            view = self.truncated_view(messages, last_iter)
             chars = (len(self.system_prompt)
                      + sum(len(m["content"]) for m in view))
             estimate = chars // CHARS_PER_TOKEN
@@ -583,21 +440,3 @@ class AgentLoop:
             elapsed = time.monotonic() - start
             raise MaxWallTimeError(
                 elapsed, self.conf.max_wall_time_seconds or elapsed)
-
-    def build_output(self, params: OutputParameter) -> SolutionOutput:
-        """Build the SolutionOutput written to solution.json."""
-        return SolutionOutput(
-            task_id=params.task_id,
-            benchmark=params.benchmark,
-            success=params.success,
-            solution=params.solution,
-            iterations=params.iterations,
-            total_requests=params.total_requests,
-            total_input_tokens=params.total_input_tokens,
-            total_output_tokens=params.total_output_tokens,
-            total_time_seconds=time.monotonic() - params.start,
-            steps=params.steps,
-            system_prompt=getattr(self, "system_prompt",
-                                  self.conf.system_prompt),
-            error=params.message,
-        )

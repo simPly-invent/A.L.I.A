@@ -3,16 +3,14 @@
 from .error import (
     AgentLoopError,
     BudgetExceededError,
-    ConsecutiveErrorsError,
     MaxInputTokensError,
     MaxIterationsError,
     MaxOutputTokensError,
     MaxWallTimeError,
     NoModelAvailableError,
-    SigStopError,
 )
 from .contract_model import ExecutionResult, LLMProtocol, SandboxProtocol
-from .agent_class_monitoring import AgentLoopConf, OutputParameter
+from .agent_class_monitoring import AgentLoopConf
 from .extracted_code import ExtractedCode
 from .models_config import AUTHORIZED_LLM, PROVIDERS, ProviderConfig
 from .tools.tools_agent import (
@@ -21,39 +19,30 @@ from .tools.tools_agent import (
     to_python_call,
 )
 from .tools.prompts import (
+    CHECK_MESSAGE,
     END_CODE,
     STOP_SEQUENCES,
-    SYSTEM_PROMPT_MBPP,
-    SYSTEM_PROMPT_SWEBENCH,
+    SYSTEM_PROMPT_CHAT,
+    SYSTEM_PROMPT_CHAT_AGENT,
+    VERIFIED,
 )
 from .llm_result import LLMResult
-from .mbpp_task_Input import MBPPTaskInput
 from .sandbox_config import SandboxConfig
-from .solution_output import SolutionOutput
-from .step_metrics import StepMetrics
-from .swe_bench_task_input import SWEBenchTaskInput
 
 __all__ = [
     "AgentLoopError",
     "BudgetExceededError",
-    "ConsecutiveErrorsError",
     "MaxInputTokensError",
     "MaxIterationsError",
     "MaxOutputTokensError",
     "MaxWallTimeError",
     "NoModelAvailableError",
-    "SigStopError",
     "ExecutionResult",
     "LLMProtocol",
     "LLMResult",
     "SandboxProtocol",
-    "MBPPTaskInput",
     "SandboxConfig",
-    "SolutionOutput",
-    "StepMetrics",
-    "SWEBenchTaskInput",
     "AgentLoopConf",
-    "OutputParameter",
     "extract_code",
     "to_python_call",
     "ExtractedCode",
@@ -61,8 +50,10 @@ __all__ = [
     "PROVIDERS",
     "ProviderConfig",
     "create_newcontext",
-    "SYSTEM_PROMPT_MBPP",
-    "SYSTEM_PROMPT_SWEBENCH",
+    "CHECK_MESSAGE",
+    "SYSTEM_PROMPT_CHAT",
+    "SYSTEM_PROMPT_CHAT_AGENT",
     "END_CODE",
     "STOP_SEQUENCES",
+    "VERIFIED",
 ]

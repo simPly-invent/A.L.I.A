@@ -441,19 +441,41 @@ class SandboxMCPBridgeMixin:
             `list_prompts`/`get_prompt` are also available.
         """
         tools_section: str = ""
+        if self.config.restricted:
+            rules = (
+                f"{self.config.max_memory_mb} MB max memory. "
+                f"Authorized imports: {self.config.authorized_imports}. "
+                f"Authorized builtins: {self.config.authorized_builtins}. "
+                "Authorized attributes: "
+                f"{self.config.authorized_attributes}. "
+                f"Authorized file path: {self.config.allowed_directories}. "
+            )
+        else:
+            rules = (
+                "No restriction: any module (os, pathlib, subprocess, "
+                "shutil, ...), any builtin, any file. Run shell commands "
+                "with subprocess.run(cmd, shell=True, capture_output=True, "
+                "text=True, timeout=...) and print what they return; "
+                "commands still running at the timeout are killed. "
+            )
         base: str = (
             f"Manual for the sandbox environment. "
             f"{self.config.max_execution_time_seconds} seconds max "
-            f"execution time, {self.config.max_memory_mb} MB max memory. "
-            f"Authorized imports: {self.config.authorized_imports}. "
-            f"Authorized builtins: {self.config.authorized_builtins}. "
-            f"Authorized attributes: {self.config.authorized_attributes}. "
-            f"Authorized file path: {self.config.allowed_directories}. "
-            f"{self.config.max_output_length} characters max output. "
-            "No network access is allowed. "
-            "Variables persist across execute() calls within the same session."
-            " Do not assume a clean namespace after a failed execution."
-            " You can use the final_answer(value) function to"
+            "execution time. "
+            + rules
+            + f"{self.config.max_output_length} characters max output. "
+            + (
+                f"Working directory: {self.config.working_directory}. "
+                if self.config.working_directory is not None else ""
+            )
+            + (
+                "Network access is allowed. "
+                if self.config.allow_network
+                else "No network access is allowed. "
+            )
+            + "Variables persist across execute() calls within the same "
+            "session. Do not assume a clean namespace after a failed "
+            "execution. You can use the final_answer(value) function to"
             " return a final answer from your code. But it must be a string "
             "or convertible to a string."
         )

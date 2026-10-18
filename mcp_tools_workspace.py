@@ -1,0 +1,632 @@
+"""MCP server exposing the files of a local project to the chat agent.
+
+Every tool is rooted at one directory (``--root``, default: the current
+directory) and refuses any path that resolves outside of it, symlinks
+included. The tools run in this server's process, never in the sandbox:
+the sandboxed code only reaches the project through them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import difflib
+import fnmatch
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+from mcp.server import MCPServer
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+SKIPPED_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", ".tox", "dist", "build",
+    "backup_memory",
+})
+MAX_LISTED_FILES = 300
+MAX_SEARCH_MATCHES = 100
+MAX_FILE_BYTES = 2_000_000
+UNREADABLE = "(binary or too large file)"
+MAX_SEARCH_RESULTS = 8
+WEB_TIMEOUT_SECONDS = 15.0
+SEARCH_URL = "https://html.duckduckgo.com/html/"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) freecode"
+RESULT_RE = re.compile(
+    r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
+    r'(?:.*?class="result__snippet"[^>]*>(.*?)</a>)?',
+    re.S,
+)
+SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head"})
+BLOCK_TAGS = frozenset({
+    "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "pre", "section", "article", "table",
+})
+
+
+class TextExtractor(HTMLParser):
+    """Visible text of an HTML page, one block per line."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.skipping = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in SKIPPED_TAGS:
+            self.skipping += 1
+        elif tag in BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in SKIPPED_TAGS and self.skipping:
+            self.skipping -= 1
+        elif tag in BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.skipping:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        lines = (" ".join(line.split())
+                 for line in "".join(self.parts).splitlines())
+        return "\n".join(line for line in lines if line)
+
+
+def html_to_text(html: str) -> str:
+    """Strip tags, scripts and styles from `html`."""
+    parser = TextExtractor()
+    parser.feed(html)
+    return parser.text()
+
+
+def result_url(href: str) -> str:
+    """Real target of a DuckDuckGo result link (``/l/?uddg=<url>``)."""
+    target = parse_qs(urlparse(href).query).get("uddg")
+    return target[0] if target else href
+
+
+class MCPServerWorkspace:
+    def __init__(
+        self,
+        root: Path,
+        allow_shell: bool = False,
+        allow_network: bool = True,
+        timeout: int = 300,
+        max_std_length: int = 10000,
+    ):
+        """Build the MCP server and register its tools.
+
+        Args:
+            root: Directory the tools are confined to.
+            allow_shell: Also register ``run_command``, which runs any
+                shell command in `root`.
+            allow_network: Also register ``web_search`` and ``fetch_url``.
+            timeout: Wall-clock limit, in seconds, for one shell command.
+            max_std_length: Maximum number of characters kept in a tool's
+                result before truncation.
+        """
+        self.root = root.resolve()
+        self.allow_shell = allow_shell
+        self.allow_network = allow_network
+        self.timeout_timer = timeout
+        self.max_std_length = max_std_length
+        self.originals: dict[Path, str | None] = {}
+        self.mcp = MCPServer("Workspace-tools")
+        self.register_tools()
+        self.register_resources()
+
+    def _truncate(self, text: str) -> str:
+        """Cut text to max_std_length chars, flagging it when trimmed."""
+        if len(text) > self.max_std_length:
+            return (
+                text[: self.max_std_length]
+                + f"... (truncated, {len(text)} chars total)"
+            )
+        return text
+
+    def _resolve(self, filepath: str) -> Path:
+        """Turn a user path into an absolute path inside the root.
+
+        Raises:
+            PermissionError: If the path escapes the root.
+        """
+        path = Path(filepath).expanduser()
+        if not path.is_absolute():
+            path = self.root / path
+        path = path.resolve()
+        if path != self.root and self.root not in path.parents:
+            raise PermissionError(
+                f"Error: {filepath} is outside the project root."
+            )
+        return path
+
+    def _relative(self, path: Path) -> str:
+        """Path relative to the root, as shown to the model."""
+        return str(path.relative_to(self.root)) or "."
+
+    def _walk(self, directory: Path) -> list[Path]:
+        """Every file under `directory`, skipping caches and VCS dirs."""
+        files: list[Path] = []
+        for current, dirs, names in os.walk(directory):
+            dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
+            files.extend(Path(current) / name for name in sorted(names))
+        return files
+
+    @staticmethod
+    def _python_syntax_error(filepath: str, content: str) -> str | None:
+        """Return a syntax-error message if a .py `content` does not parse."""
+        if not filepath.endswith(".py"):
+            return None
+        try:
+            ast.parse(content)
+        except SyntaxError as e:
+            return f"{e.msg} (line {e.lineno})"
+        return None
+
+    def _read_text(self, path: Path) -> str:
+        """Read a text file, refusing directories, huge and binary files."""
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Error: File {self._relative(path)} not found."
+            )
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError(
+                f"Error: {self._relative(path)} is too large to read."
+            )
+        data = path.read_bytes()
+        if b"\0" in data[:8192]:
+            raise ValueError(
+                f"Error: {self._relative(path)} is a binary file."
+            )
+        return data.decode("utf-8", errors="replace")
+
+    def _current_text(self, path: Path) -> str | None:
+        """Content of `path` for a diff: None when it does not exist."""
+        if not path.is_file():
+            return None
+        try:
+            return self._read_text(path)
+        except (OSError, ValueError):
+            return UNREADABLE
+
+    def _remember(self, path: Path) -> None:
+        """Keep the content `path` had before the first change to it."""
+        if path not in self.originals:
+            self.originals[path] = self._current_text(path)
+
+    def _session_diff(self, filepath: str | None) -> str:
+        """Unified diff of the changes made through these tools."""
+        paths = sorted(self.originals)
+        if filepath is not None:
+            target = self._resolve(filepath)
+            paths = [path for path in paths
+                     if path == target or target in path.parents]
+        chunks: list[str] = []
+        for path in paths:
+            before = self.originals[path]
+            after = self._current_text(path)
+            if before == after:
+                continue
+            relative = self._relative(path)
+            if UNREADABLE in (before, after):
+                chunks.append(f"Binary file {relative} changed")
+                continue
+            chunks.append("\n".join(difflib.unified_diff(
+                (before or "").splitlines(), (after or "").splitlines(),
+                f"a/{relative}" if before is not None else "/dev/null",
+                f"b/{relative}" if after is not None else "/dev/null",
+                lineterm="",
+            )))
+        return "\n".join(chunks)
+
+    def _write_text(self, path: Path, content: str) -> str:
+        """Write `content`, then flag a Python syntax error if any."""
+        self._remember(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        relative = self._relative(path)
+        syntax_error = self._python_syntax_error(relative, content)
+        if syntax_error:
+            return (
+                f"\nWarning: {relative} now has a syntax error: "
+                f"{syntax_error}."
+            )
+        return ""
+
+    def register_resources(self) -> None:
+        """Register the ``workspace://root`` resource."""
+
+        @self.mcp.resource("workspace://root", name="root")
+        def get_root() -> str:
+            """Absolute path of the project the tools are rooted at."""
+            return str(self.root)
+
+    def register_tools(self) -> None:
+        """Register the workspace MCP tools.
+
+        Registers:
+            list_files: List project files matching a glob pattern.
+            read_file: Read a file with line numbers (cat -n).
+            write_file: Create or overwrite a file.
+            edit_file: Replace an exact, unique string in a file.
+            delete_file: Delete a file or a directory.
+            session_diff: Diff of every change made through these tools.
+            search_code: Regex search across the project.
+            get_diff: Unified git diff of the uncommitted changes.
+            web_search: Search the web (unless --no-network).
+            fetch_url: Read a web page as text (unless --no-network).
+            run_command: Run a shell command (only with --allow-shell).
+        """
+
+        @self.mcp.tool()
+        def list_files(directory: str = ".", pattern: str = "*") -> str:
+            """List project files matching a glob pattern, recursively.
+
+            Args:
+                directory: Directory to list, relative to the project root.
+                pattern: A glob matched against file names (e.g. "*.py").
+
+            Returns:
+                One path per line, relative to the project root.
+            """
+            try:
+                base = self._resolve(directory)
+            except PermissionError as e:
+                return str(e)
+            if not base.is_dir():
+                return f"Error: Directory {directory} not found."
+            matches = [
+                self._relative(path) for path in self._walk(base)
+                if fnmatch.fnmatch(path.name, pattern)
+            ]
+            if not matches:
+                return "(no file found)"
+            listed = "\n".join(matches[:MAX_LISTED_FILES])
+            if len(matches) > MAX_LISTED_FILES:
+                listed += (f"\n... +{len(matches) - MAX_LISTED_FILES} more, "
+                           "narrow the directory or the pattern")
+            return listed
+
+        @self.mcp.tool()
+        def read_file(
+            filepath: str, start_line: int = 1, end_line: int | None = None
+        ) -> str:
+            """Read a file's content with line numbers, ``cat -n``-style.
+
+            Args:
+                filepath: Path to the file, relative to the project root.
+                start_line: First line to include (1-based).
+                end_line: Last line to include. When None, read to the end.
+
+            Returns:
+                Each requested line as ``<line_number>\tline_content``,
+                or an error message.
+            """
+            try:
+                lines = self._read_text(self._resolve(filepath)).splitlines()
+            except (OSError, ValueError) as e:
+                return str(e)
+            start = max(start_line, 1)
+            end = len(lines) if end_line is None else min(end_line,
+                                                          len(lines))
+            numbered = "\n".join(
+                f"{number:6}\t{lines[number - 1]}"
+                for number in range(start, end + 1)
+            )
+            return self._truncate(numbered) or "(empty file)"
+
+        @self.mcp.tool()
+        def write_file(filepath: str, content: str) -> str:
+            """Create a file, or overwrite it entirely, with `content`.
+
+            Args:
+                filepath: Path to the file, relative to the project root.
+                    Missing parent directories are created.
+                content: The full new content of the file.
+
+            Returns:
+                A success message, with a warning when a .py file no
+                longer parses, or an error message.
+            """
+            try:
+                path = self._resolve(filepath)
+                if path.is_dir():
+                    return f"Error: {filepath} is a directory."
+                existed = path.exists()
+                warning = self._write_text(path, content)
+            except OSError as e:
+                return str(e)
+            verb = "Overwrote" if existed else "Created"
+            return (f"{verb} {self._relative(path)} "
+                    f"({len(content.splitlines())} lines).{warning}")
+
+        @self.mcp.tool()
+        def edit_file(filepath: str, old_str: str, new_str: str) -> str:
+            """Replace an exact, unique string in a file.
+
+            Args:
+                filepath: Path to the file, relative to the project root.
+                old_str: The exact substring to replace. Must occur
+                    exactly once in the file.
+                new_str: The text to put in its place.
+
+            Returns:
+                A success message, or an explicit error message if the
+                file is missing or old_str occurs zero or several times.
+            """
+            try:
+                path = self._resolve(filepath)
+                file = self._read_text(path)
+            except (OSError, ValueError) as e:
+                return str(e)
+            occurence = file.count(old_str)
+            if occurence == 0:
+                return f"Error: String '{old_str}' not found in {filepath}."
+            if occurence > 1:
+                return (
+                    f"Error: String '{old_str}' found {occurence} times in "
+                    f"{filepath}. Please specify a unique string to replace."
+                )
+            try:
+                warning = self._write_text(path,
+                                           file.replace(old_str, new_str))
+            except OSError as e:
+                return str(e)
+            return f"Successfully edited {self._relative(path)}.{warning}"
+
+        @self.mcp.tool()
+        def delete_file(filepath: str, recursive: bool = False) -> str:
+            """Delete a file, or a directory.
+
+            Args:
+                filepath: Path to delete, relative to the project root.
+                recursive: Also delete a non-empty directory and
+                    everything in it. An empty directory needs no flag.
+
+            Returns:
+                A success message, or an error message.
+            """
+            try:
+                path = self._resolve(filepath)
+            except PermissionError as e:
+                return str(e)
+            if path == self.root:
+                return "Error: refusing to delete the project root."
+            if not path.exists() and not path.is_symlink():
+                return f"Error: {filepath} not found."
+            relative = self._relative(path)
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    if recursive:
+                        for file in self._walk(path):
+                            self._remember(file)
+                        shutil.rmtree(path)
+                    elif any(path.iterdir()):
+                        return (f"Error: {relative} is a non-empty "
+                                "directory, pass recursive=True to delete "
+                                "it with its content.")
+                    else:
+                        path.rmdir()
+                else:
+                    self._remember(path)
+                    path.unlink()
+            except OSError as e:
+                return f"Error: {e}"
+            return f"Deleted {relative}."
+
+        @self.mcp.tool()
+        def search_code(pattern: str, file_pattern: str = "*") -> str:
+            """Search a regular expression across the project's files.
+
+            Args:
+                pattern: A Python regular expression.
+                file_pattern: A glob matched against file names.
+
+            Returns:
+                One match per line as ``path:line_number line_content``.
+            """
+            try:
+                regex = re.compile(pattern)
+            except re.error as e:
+                return f"Error: invalid regular expression: {e}"
+            matches: list[str] = []
+            for path in self._walk(self.root):
+                if not fnmatch.fnmatch(path.name, file_pattern):
+                    continue
+                try:
+                    text = self._read_text(path)
+                except (OSError, ValueError):
+                    continue
+                for number, line in enumerate(text.splitlines(), 1):
+                    if regex.search(line):
+                        matches.append(f"{self._relative(path)}:{number} "
+                                       f"{line.strip()[:200]}")
+                if len(matches) >= MAX_SEARCH_MATCHES:
+                    matches.append("... (too many matches, refine the "
+                                   "pattern)")
+                    break
+            return self._truncate("\n".join(matches)) or "(no match)"
+
+        @self.mcp.tool()
+        def get_diff() -> str:
+            """Return the unified git diff of the uncommitted changes."""
+            return self._run(["git", "diff"]) or "(no change)"
+
+        @self.mcp.tool()
+        def session_diff(filepath: str | None = None) -> str:
+            """Unified diff of what write_file, edit_file and delete_file
+            changed since freecode started, created and deleted files
+            included, the user's own changes left out. Works outside git.
+
+            Args:
+                filepath: Only this file or directory, relative to the
+                    project root. When None, every changed file.
+
+            Returns:
+                The diff, ``a/`` before and ``b/`` after, or "(no change)".
+            """
+            try:
+                diff = self._session_diff(filepath)
+            except PermissionError as e:
+                return str(e)
+            return self._truncate(diff) or "(no change)"
+
+        if self.allow_network:
+            self.register_web_tools()
+
+        if not self.allow_shell:
+            return
+
+        @self.mcp.tool()
+        def run_command(command: str) -> str:
+            """Run a shell command from the project root.
+
+            Args:
+                command: The command, run with ``bash -c``.
+
+            Returns:
+                stdout, then stderr and the exit code when relevant.
+            """
+            return self._run(["bash", "-c", command]) or "(no output)"
+
+    def register_web_tools(self) -> None:
+        """Register ``web_search`` and ``fetch_url``."""
+
+        @self.mcp.tool()
+        def web_search(query: str) -> str:
+            """Search the web with DuckDuckGo.
+
+            Args:
+                query: The search terms.
+
+            Returns:
+                One result per block: title, URL, then a snippet.
+            """
+            try:
+                response = httpx.post(
+                    SEARCH_URL, data={"q": query},
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=WEB_TIMEOUT_SECONDS, follow_redirects=True,
+                )
+                response.raise_for_status()
+            except httpx.HTTPError as e:
+                return f"Error: search failed: {e}"
+            results = []
+            for href, title, snippet in RESULT_RE.findall(response.text):
+                results.append(f"{html_to_text(title)}\n{result_url(href)}\n"
+                               f"{html_to_text(snippet or '')}")
+                if len(results) >= MAX_SEARCH_RESULTS:
+                    break
+            return "\n\n".join(results) or "(no result)"
+
+        @self.mcp.tool()
+        def fetch_url(url: str) -> str:
+            """Download a web page and return its visible text.
+
+            Args:
+                url: An http(s) URL.
+
+            Returns:
+                The page's text (HTML stripped), truncated, or an error
+                message.
+            """
+            if urlparse(url).scheme not in ("http", "https"):
+                return f"Error: not an http(s) URL: {url}"
+            try:
+                response = httpx.get(
+                    url, headers={"User-Agent": USER_AGENT},
+                    timeout=WEB_TIMEOUT_SECONDS, follow_redirects=True,
+                )
+                response.raise_for_status()
+            except httpx.HTTPError as e:
+                return f"Error: fetch failed: {e}"
+            text = response.text
+            if "html" in response.headers.get("content-type", ""):
+                text = html_to_text(text)
+            return self._truncate(text) or "(empty page)"
+
+    def _run(self, argv: list[str]) -> str:
+        """Run a command in the root under the timeout, fold its output."""
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=self.root,
+                capture_output=True,
+                timeout=self.timeout_timer,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return f"Error: command timed out after {self.timeout_timer} s."
+        except OSError as e:
+            return f"Error: {e}"
+        parts: list[str] = []
+        if proc.stdout:
+            parts.append(self._truncate(proc.stdout.decode(errors="replace")))
+        if proc.stderr:
+            stderr = proc.stderr.decode(errors="replace")
+            parts.append(f"---- stderr ----\n{self._truncate(stderr)}")
+        if proc.returncode != 0:
+            parts.append(f"(exit code {proc.returncode})")
+        return "\n".join(parts)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(prog="server-workspace")
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="Project directory the tools are confined to (default: .).",
+    )
+    parser.add_argument(
+        "--allow-shell",
+        default=False,
+        action="store_true",
+        help="Register run_command, which runs any shell command.",
+    )
+    parser.add_argument(
+        "--no-network",
+        default=False,
+        action="store_true",
+        help="Do not register web_search and fetch_url.",
+    )
+    parser.add_argument(
+        "--http",
+        default=False,
+        action="store_true",
+        help="Command to launch an MCP server with http.",
+    )
+    parser.add_argument(
+        "--host",
+        default="localhost",
+        help="host to bind the server to (default: localhost)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Config the port to bind the server to (default: 8080).",
+    )
+    args = parser.parse_args()
+
+    root = Path(args.root)
+    if not root.is_dir():
+        print(f"Error: --root {args.root} is not a directory.",
+              file=sys.stderr)
+        sys.exit(1)
+    server = MCPServerWorkspace(root, allow_shell=args.allow_shell,
+                                allow_network=not args.no_network)
+
+    if args.http:
+        server.mcp.run("streamable-http", host=args.host, port=args.port)
+    else:
+        server.mcp.run()

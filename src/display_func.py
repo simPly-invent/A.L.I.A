@@ -2,46 +2,14 @@
 
 from __future__ import annotations
 
+import re
+import shutil
 import sys
-
-from schemas import SolutionOutput
+import textwrap
 
 
 def err(msg: str) -> None:
     print(msg, file=sys.stderr)
-
-
-def show_steps(out: SolutionOutput) -> None:
-    """Print every step's code and truncated observation."""
-    for step in out.steps:
-        print(
-            f"\n--- step {step.step} "
-            f"({step.input_tokens} in / {step.output_tokens} out, "
-            f"{step.request_time_ms:.0f} ms) ---"
-        )
-        print(step.sandbox_input or "(aucun bloc de code)")
-        print(f"  -> {step.sandbox_output.strip()[:400]}")
-
-
-def show_summary(out: SolutionOutput, limits: dict | None = None) -> None:
-    """Print the run summary, as value/limit when `limits` is given."""
-    limits = limits or {}
-
-    def ratio(value, key: str) -> str:
-        return f"{value}/{limits[key]}" if key in limits else f"{value}"
-
-    elapsed = f"{out.total_time_seconds:.1f}"
-    print("\n" + "=" * 60)
-    print(f"success    : {out.success}")
-    print(f"solution   : {out.solution!r}")
-    print(f"iterations : {out.iterations}   requests: {out.total_requests}")
-    print(
-        f"tokens     : {ratio(out.total_input_tokens, 'input')} in "
-        f"/ {ratio(out.total_output_tokens, 'output')} out"
-    )
-    print(f"temps      : {ratio(elapsed, 'wall_time')} s")
-    if out.error:
-        print(f"error      : {out.error}")
 
 
 def show_llm_debug(
@@ -51,13 +19,15 @@ def show_llm_debug(
     err(f"  reponse        : {text[:200]}")
 
 
-def show_key_rotation(
-        index: int, total: int, model: str, status: int | str) -> None:
-    err(f"{status} rate limit -> token {index}/{total} sur {model}")
+def show_key_rotation(index: int, total: int, model: str,
+                      status: int | str, detail: str = "") -> None:
+    reason = f" [{detail}]" if detail else ""
+    err(f"{status} rate limit{reason} -> token {index}/{total} sur {model}")
 
 
-def show_wait(status: int | str, seconds: float, model: str) -> None:
-    err(f"{status} -> attente {seconds:.0f} s sur {model} (NO_FALLBACK)")
+def show_wait(status: int | str, seconds: float, model: str,
+              reason: str = "NO_FALLBACK") -> None:
+    err(f"{status} -> attente {seconds:.0f} s sur {model} ({reason})")
 
 
 def show_pause(seconds: float) -> None:
@@ -71,3 +41,88 @@ def show_switch(status: int | str, model: str, api_url: str) -> None:
 
 def show_error(msg: str) -> None:
     err(msg)
+
+
+DIM = "\033[2m"
+BOLD = "\033[1m"
+GREEN = "\033[32m"
+RED = "\033[31m"
+CYAN = "\033[36m"
+RESET = "\033[0m"
+MAX_SHOWN_LINES = 8
+ANSWER_COLUMNS = 80
+LINE_PREFIX = re.compile(r"\s*(?:>\s?|(?:[-*+]|\d+[.)])\s+)?")
+
+
+def clip_lines(text: str, max_lines: int = MAX_SHOWN_LINES) -> str:
+    lines = text.strip().splitlines()
+    if len(lines) > max_lines:
+        lines = lines[:max_lines] + [f"... (+{len(lines) - max_lines} lines)"]
+    return "\n".join(lines)
+
+
+def show_step(step: int, code: str, observation: str) -> None:
+    """Print the code a chat step ran and the start of its observation."""
+    print(f"{DIM}--- step {step} ---")
+    if code:
+        print("\n".join(f"  > {line}" for line in code.splitlines()))
+    print("\n".join(f"  {line}" for line in
+                    clip_lines(observation).splitlines()) + RESET)
+
+
+def wrap_line(line: str, width: int) -> list[str]:
+    """Wrap one markdown line, list items and quotes keep their indent."""
+    prefix = LINE_PREFIX.match(line).group()  # type: ignore[union-attr]
+    follow = prefix if prefix.strip().startswith(">") else " " * len(prefix)
+    return textwrap.wrap(
+        line[len(prefix):], width, initial_indent=prefix,
+        subsequent_indent=follow, break_long_words=False,
+        break_on_hyphens=False,
+    ) or [line]
+
+
+def wrap_answer(text: str, width: int = ANSWER_COLUMNS) -> str:
+    """Wrap prose at `width` columns; code blocks and tables stay as is."""
+    lines: list[str] = []
+    in_code = False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_code = not in_code
+        if (in_code or len(line) <= width or line.lstrip().startswith(
+                ("```", "~~~", "|")) or not line.strip()):
+            lines.append(line)
+        else:
+            lines.extend(wrap_line(line, width))
+    return "\n".join(lines)
+
+
+def show_check(check: int, total: int) -> None:
+    """Announce that the model is asked to verify its work."""
+    print(f"{DIM}--- verification {check}/{total}: le resultat "
+          f"correspond-il a la demande ? ---{RESET}")
+
+
+def show_answer(answer: str) -> None:
+    width = min(ANSWER_COLUMNS, shutil.get_terminal_size().columns)
+    print(f"\n{GREEN}{BOLD}freecode{RESET}\n{wrap_answer(answer, width)}\n")
+
+
+def show_diff(diff: str) -> None:
+    """Print a unified diff, colored like ``git diff``."""
+    for line in diff.splitlines():
+        if line.startswith(("+++", "---")):
+            print(f"{BOLD}{line}{RESET}")
+        elif line.startswith("+"):
+            print(f"{GREEN}{line}{RESET}")
+        elif line.startswith("-"):
+            print(f"{RED}{line}{RESET}")
+        elif line.startswith("@@"):
+            print(f"{CYAN}{line}{RESET}")
+        else:
+            print(line)
+
+
+def show_turn_stats(used_in: int, used_out: int, model: str,
+                    history_tokens: int) -> None:
+    print(f"{DIM}[{model} | session {used_in} in / {used_out} out | "
+          f"history ~{history_tokens} tokens]{RESET}")

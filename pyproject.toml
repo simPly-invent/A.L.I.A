@@ -1,5 +1,5 @@
 [project]
-name = "agent-smith"
+name = "freecode"
 version = "0.1.0"
 requires-python = "==3.10.*"
 dependencies = [
@@ -9,11 +9,11 @@ dependencies = [
     "python-dotenv>=1.0",
     "dill>=0.3",
     "mcp-types>=2.0.0",
-    "docker>=7.2.0",
 ]
 
 [project.scripts]
 sandbox = "src.sandbox.cli:main"
+freecode = "agent_chat.__main__:entry"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10", "flake8>=7.0"]
@@ -23,28 +23,25 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src", "schemas", "llm", "agent/agent_mbpp", "agent/agent_swebench"]
+packages = ["src", "schemas", "llm", "agent/agent_chat"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.mypy]
-exclude = ["^moulinette/", "^\\.venv/", "^BENCHMARK/", "^cache/"]
+exclude = ["^\\.venv/"]
 
 [[tool.mypy.overrides]]
-# Third-party packages that ship no type information. `types-docker` and
-# friends are not dependencies we want to add just for the checker, and
-# `moulinette` is the evaluation harness, not our code.
-module = ["docker.*", "dill.*", "moulinette.*"]
+# Third-party package that ships no type information.
+module = ["dill.*"]
 ignore_missing_imports = true
 
 [tool.ruff.lint.per-file-ignores]
 # The sandbox is an isolation boundary: it runs untrusted code and bridges
 # to an external MCP process, so broad `except Exception` is intentional.
-# Same for mcp_tools_mbpp
+# Same for mcp_tools_workspace.
 "src/sandbox/core.py" = ["BLE001", "S102"]
 "src/sandbox/namespace.py" = ["BLE001"]
 "src/sandbox/mcp_bridge.py" = ["BLE001"]
 "src/sandbox/cli.py" = ["BLE001"]
-"mcp_tools_mbpp.py" = ["BLE001", "S102"]
-"mcp_tools_swebench.py" = ["BLE001", "S102"]
+"mcp_tools_workspace.py" = ["BLE001"]

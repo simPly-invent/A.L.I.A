@@ -49,7 +49,7 @@ class MCPClient:
     ) -> None:
         """Args:
         command_stdio: Shell command to launch the MCP server over
-            stdio (e.g. ``"python mcp_tools_mbpp.py"``), split with
+            stdio (e.g. ``"python mcp_tools_workspace.py"``), split with
             `shlex.split`. Ignored if `url` is set.
         url: HTTP URL of an already-running MCP server. Takes
             priority over `command_stdio` when both are given.
@@ -175,7 +175,7 @@ class MCPClient:
         """Read one resource.
 
         Args:
-            uri: The resource's URI (e.g. ``"mbpp://task"``).
+            uri: The resource's URI (e.g. ``"workspace://root"``).
 
         Returns:
             Its contents — text or base64-encoded binary, depending on

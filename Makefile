@@ -1,62 +1,61 @@
-TASK ?= cache/mbpp_task.json
-SWE_TASK ?= cache/swebench_task.json
-OUT  ?= solution.json
 MODEL ?= qwen/qwen3.8-27b
+ENV_FILE ?= $(CURDIR)/.env
+RC ?= $(HOME)/.$(notdir $(SHELL))rc
+FREECODE_ALIAS = alias freecode='uv run --project $(CURDIR) --env-file $(ENV_FILE) python -m agent_chat'
 
 install:
 	uv sync
 	make banner
-	test -f .env || cp .env.example .env
-	@echo "Please edit .env file to add your API keys."
+	@$(MAKE) --no-print-directory keys alias
+
+keys:
+	@test -f $(ENV_FILE) || cp .env.example $(ENV_FILE)
+	@chmod 600 $(ENV_FILE)
+	@echo "Cles API (vide = garder l'actuelle, plusieurs cles separees par des virgules)"
+	@for var in $$(grep -o '^[A-Z_]*_API_KEY' .env.example); do \
+		printf '%s: ' "$$var"; \
+		stty -echo 2>/dev/null; read -r value; stty echo 2>/dev/null; echo; \
+		if [ -n "$$value" ]; then \
+			grep -v "^$$var=" $(ENV_FILE) > $(ENV_FILE).tmp; \
+			echo "$$var=$$value" >> $(ENV_FILE).tmp; \
+			cat $(ENV_FILE).tmp > $(ENV_FILE); \
+			rm -f $(ENV_FILE).tmp; \
+		fi; \
+	done
+	@echo "Cles enregistrees dans $(ENV_FILE)"
+
+alias:
+	@touch $(RC)
+	@sed -i '/^alias \(openloi\|freecode\)=/d' $(RC)
+	@echo "$(FREECODE_ALIAS)" >> $(RC)
+	@echo "Alias freecode ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
 
 
 
 banner:
-	@printf '\033[1;38;5;118m%s\033[0m\n' ' █████╗  ██████╗ ███████╗███╗   ██╗████████╗    ███████╗███╗   ███╗██╗████████╗██╗  ██╗'
-	@printf '\033[1;38;5;82m%s\033[0m\n' '██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝    ██╔════╝████╗ ████║██║╚══██╔══╝██║  ██║'
-	@printf '\033[1;38;5;46m%s\033[0m\n' '███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║       ███████╗██╔████╔██║██║   ██║   ███████║'
-	@printf '\033[1;38;5;40m%s\033[0m\n' '██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║       ╚════██║██║╚██╔╝██║██║   ██║   ██╔══██║'
-	@printf '\033[1;38;5;34m%s\033[0m\n' '██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║       ███████║██║ ╚═╝ ██║██║   ██║   ██║  ██║'
-	@printf '\033[1;38;5;28m%s\033[0m\n' '╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝       ╚══════╝╚═╝     ╚═╝╚═╝   ╚═╝   ╚═╝  ╚═╝'
+	@printf '\033[1;38;5;118m%s\033[0m\n' '███████╗██████╗ ███████╗███████╗ ██████╗ ██████╗ ██████╗ ███████╗'
+	@printf '\033[1;38;5;82m%s\033[0m\n' '██╔════╝██╔══██╗██╔════╝██╔════╝██╔════╝██╔═══██╗██╔══██╗██╔════╝'
+	@printf '\033[1;38;5;46m%s\033[0m\n' '█████╗  ██████╔╝█████╗  █████╗  ██║     ██║   ██║██║  ██║█████╗'
+	@printf '\033[1;38;5;40m%s\033[0m\n' '██╔══╝  ██╔══██╗██╔══╝  ██╔══╝  ██║     ██║   ██║██║  ██║██╔══╝'
+	@printf '\033[1;38;5;34m%s\033[0m\n' '██║     ██║  ██║███████╗███████╗╚██████╗╚██████╔╝██████╔╝███████╗'
+	@printf '\033[1;38;5;28m%s\033[0m\n' '╚═╝     ╚═╝  ╚═╝╚══════╝╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝'
 
-run:
-	clear
-	make banner
-	@read -p "Enter your benchmark category (0 = mbpp, 1 = swe): " bench; \
-	if [ "$$bench" = 0 ]; then \
-		uv run python -m agent_mbpp --task-file $(TASK) --output $(OUT) $(if $(MODEL),--model-name $(MODEL)); \
-	else \
-		uv run python -m agent_swebench --task-file $(SWE_TASK) --output $(OUT) $(if $(MODEL),--model-name $(MODEL)); \
-	fi
-
-
-
-solution:
-	uv run python -m moulinette dump mbpp --task-id 3 --output task.json
-
-
-run_mbpp:
-	uv run python -m agent_mbpp --task-file $(TASK) --output $(OUT) $(if $(MODEL),--model-name $(MODEL))
-
-run_sw-bench:
-	uv run python -m agent_swebench --task-file $(SWE_TASK) --output $(OUT) $(if $(MODEL),--model-name $(MODEL))
+chat:
+	uv run python -m agent_chat $(if $(MODEL),--model-name $(MODEL))
 
 clean: 
 	find . -type d -name "__pycache__" -exec rm -rf {} +
-	find . -type d -name "backup_memory" -exec rm -rf {} + 
 
 fclean:
 	find . -type d -name "__pycache__" -exec rm -rf {} +
-	find . -type d -name "backup_memory" -exec rm -rf {} +
 	find . -type d -name ".mypy_cache" -exec rm -rf {} +
 	echo "GROQ_API_KEY=" > .env.example
 	echo "GEMINI_API_KEY=" >> .env.example
 	echo "MISTRAL_API_KEY=" >> .env.example
-	echo "TESTBED_PATH=" >> .env.example
 	rm -rf .venv
 	rm -f .env
 
 
 lint:
-	uv run flake8 --extend-exclude moulinette,.venv,BENCHMARK,cache .
+	uv run flake8 --extend-exclude .venv .
 	uv run mypy .

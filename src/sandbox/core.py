@@ -10,6 +10,7 @@ running in this (the parent) process — see `mcp_bridge.py`.
 
 from __future__ import annotations
 
+import os
 import resource
 import signal
 import socket
@@ -231,19 +232,30 @@ class Sandbox(
             tool_docs: Tool name -> description, propagated onto each
                 proxy's `__doc__` (see `_make_tool_proxy`).
         """
-        socket_module: Any = socket
-        socket_module.socket = self._blocked_call
+        if not self.config.allow_network:
+            socket_module: Any = socket
+            socket_module.socket = self._blocked_call
+        if self.config.working_directory is not None:
+            os.chdir(self.config.working_directory)
+        # stdin and the stdout/stderr file descriptors are redirected so
+        # the commands the code starts never touch the user's terminal.
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull, 0)
+        os.dup2(temp_stdout.fileno(), 1)
+        os.dup2(temp_stderr.fileno(), 2)
         signal.signal(signal.SIGTERM, self._timeout_handler)
-        limit_bytes = self.config.max_memory_mb * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-        resource.setrlimit(
-            resource.RLIMIT_NPROC,
-            (self.config.max_processes, self.config.max_processes),
-        )
-        resource.setrlimit(
-            resource.RLIMIT_NOFILE,
-            (self.config.max_open_files, self.config.max_open_files),
-        )
+        if self.config.restricted:
+            limit_bytes = self.config.max_memory_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS,
+                               (limit_bytes, limit_bytes))
+            resource.setrlimit(
+                resource.RLIMIT_NPROC,
+                (self.config.max_processes, self.config.max_processes),
+            )
+            resource.setrlimit(
+                resource.RLIMIT_NOFILE,
+                (self.config.max_open_files, self.config.max_open_files),
+            )
         if namespace_save is not None:
             self._restore_namespace(namespace, namespace_save)
 
@@ -280,7 +292,8 @@ class Sandbox(
         for out_queue in (queue, tool_requests):
             if out_queue._thread is None:
                 out_queue._start_thread()
-        self._disable_threads()
+        if self.config.restricted:
+            self._disable_threads()
 
         start = time.monotonic()
         result = ExecutionResult()
@@ -368,9 +381,15 @@ class Sandbox(
             did_timeout: bool = False
 
             p.start()
-            did_timeout = self._wait_for_worker(p)
             try:
-                result, namespace_bytes = q.get(timeout=5)
+                did_timeout, received = self._wait_for_worker(p, q)
+            except BaseException:
+                self._kill_worker(p)
+                raise
+            try:
+                if received is None:
+                    received = q.get(timeout=5)
+                result, namespace_bytes = received
                 self._namespace_save = namespace_bytes
             except Empty:
                 namespace_bytes = None
@@ -394,27 +413,36 @@ class Sandbox(
                 q.close()
         return result
 
-    def _wait_for_worker(self, p: Process) -> bool:
+    def _wait_for_worker(
+        self, p: Process, q: Queue[tuple[ExecutionResult, bytes]]
+    ) -> tuple[bool, tuple[ExecutionResult, bytes] | None]:
         """Wait for the worker, enforcing the timeout net of MCP wait time.
+
+        The result queue is read while waiting: a worker only exits once
+        its queue's feeder thread has flushed everything into the pipe,
+        so a result larger than the pipe buffer (a big namespace) would
+        otherwise block it until the timeout.
 
         Args:
             p: The worker process to wait on.
+            q: The queue the worker sends its result on.
 
         Returns:
-            True if the worker had to be force-killed (`terminate()`
-            then `kill()`) for overrunning `max_execution_time_seconds`;
-            False if it finished on its own.
+            Whether the worker had to be force-killed (`terminate()`
+            then `kill()`) for overrunning `max_execution_time_seconds`,
+            and its result when it was already received.
 
         Time spent blocked on an MCP tool call (tracked via
         `_mcp_wait_total`/`_mcp_active_since`, updated by the bridge
         thread) is subtracted from the elapsed time before comparing
         against the limit — MCP tool calls run outside the sandbox and
         aren't subject to its timeout, so a legitimately slow tool
-        (e.g. `run_tests` pulling a Docker image) doesn't cause a false
+        (e.g. `run_command` running a long build) doesn't cause a false
         timeout here.
         """
         offset: float = 0.0
         start: float = time.monotonic()
+        received: tuple[ExecutionResult, bytes] | None = None
         while p.is_alive():
             with self._mcp_lock:
                 offset = self._mcp_wait_total
@@ -424,14 +452,26 @@ class Sandbox(
                 time.monotonic() - start
             ) - offset >= self.config.max_execution_time_seconds:
                 break
-            p.join(timeout=0.1)
+            if received is None:
+                try:
+                    received = q.get(timeout=0.1)
+                except Empty:
+                    pass
+            else:
+                p.join(timeout=0.1)
         if p.is_alive():
-            p.terminate()
-            p.join(timeout=1)
-            p.kill()
-            p.join(timeout=1)
-            return True
-        return False
+            self._kill_worker(p)
+            return True, received
+        return False, received
+
+    @staticmethod
+    def _kill_worker(p: Process) -> None:
+        """Stop the worker: SIGTERM first, so it still reports its
+        partial output, then SIGKILL."""
+        p.terminate()
+        p.join(timeout=1)
+        p.kill()
+        p.join(timeout=1)
 
     def close(self) -> None:
         """Tear down the MCP connection and bridge thread, if any.

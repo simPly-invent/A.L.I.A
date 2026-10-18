@@ -57,13 +57,18 @@ DISALLOWED_MODULES = frozenset(
     }
 )
 
-BLOCKED_AUDIT_EVENTS = frozenset(
+NETWORK_AUDIT_EVENTS = frozenset(
     {
         "socket.connect",
         "socket.bind",
         "socket.getaddrinfo",
         "socket.gethostbyname",
         "socket.sethostname",
+    }
+)
+
+BLOCKED_AUDIT_EVENTS = NETWORK_AUDIT_EVENTS | frozenset(
+    {
         "os.system",
         "os.exec",
         "os.spawn",
@@ -187,7 +192,7 @@ class SandboxSecurityMixin:
         Raises:
             PermissionError: If `file`'s real path (after resolving `..`
                 and symlinks via `os.path.realpath`, so a traversal like
-                ``/testbed/../etc/passwd`` can't escape the check) isn't
+                ``/tmp/agent/../etc/passwd`` can't escape the check) isn't
                 inside one of `config.allowed_directories`.
         """
         name = os.fsdecode(file)
@@ -249,14 +254,23 @@ class SandboxSecurityMixin:
         Called once inside the worker process, right before the untrusted
         code runs. Enforces the filesystem allowlist on every `open` (not
         just the `open` builtin, so `os.open`/`pathlib` are covered too) and
-        blocks the network, process-spawn, fork, thread-start and `ctypes`
-        audit events in `BLOCKED_AUDIT_EVENTS`. Because an audit hook cannot
+        blocks the network (unless `config.allow_network`), process-spawn,
+        fork, thread-start and `ctypes` audit events in
+        `BLOCKED_AUDIT_EVENTS`. Because an audit hook cannot
         be removed, this holds for the rest of the worker's life — which is
         fine, the worker only serializes its namespace and exits afterwards,
         as long as any thread it needs (the `multiprocessing.Queue` feeders)
         is started before this is called.
         """
         allowed = tuple(self.config.allowed_directories) + PYTHON_PREFIXES
+        check_files = self.config.restricted
+        blocked = BLOCKED_AUDIT_EVENTS if check_files else frozenset()
+        if self.config.allow_network:
+            blocked = blocked - NETWORK_AUDIT_EVENTS
+        else:
+            blocked = blocked | NETWORK_AUDIT_EVENTS
+        if not check_files and not blocked:
+            return
 
         def _open_allowed(path: Any) -> bool:
             if isinstance(path, int):
@@ -273,11 +287,11 @@ class SandboxSecurityMixin:
 
         def hook(event: str, args: tuple[Any, ...]) -> None:
             if event == "open":
-                if args and not _open_allowed(args[0]):
+                if check_files and args and not _open_allowed(args[0]):
                     raise PermissionError(
                         f"Error: Access to file '{args[0]}' is not allowed."
                     )
-            elif event in BLOCKED_AUDIT_EVENTS:
+            elif event in blocked:
                 raise PermissionError(
                     f"Error: Operation '{event}' is disabled in the sandbox."
                 )
@@ -301,6 +315,8 @@ class SandboxSecurityMixin:
             tree = ast.parse(code)
         except SyntaxError as e:
             return f"Error: SyntaxError in code: {e}"
+        if not self.config.restricted:
+            return None
 
         for node in ast.walk(tree):
             if (

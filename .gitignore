@@ -2,9 +2,4 @@ __pycache__
 src/__pycache__
 .venv
 .env
-cache/
-evaluations/
 .data.txt
-solution.json
-!BENCHMARK/**/solution.json
-moulinette/

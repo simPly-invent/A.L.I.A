@@ -1,33 +1,29 @@
-"""Agent loop configuration and output parameters."""
-
-from dataclasses import dataclass
+"""Agent loop configuration."""
 
 from .contract_model import LLMProtocol, SandboxProtocol
-from .step_metrics import StepMetrics
 from .tools.limits import (
-    MBPP_MAX_INPUT_TOKENS,
-    MBPP_MAX_ITERATIONS,
-    MBPP_MAX_OUTPUT_TOKENS,
-    MBPP_MAX_WALL_TIME_SECONDS,
+    CHAT_MAX_INPUT_TOKENS,
+    CHAT_MAX_ITERATIONS,
+    CHAT_MAX_OUTPUT_TOKENS,
+    CHAT_MAX_WALL_TIME_SECONDS,
 )
 from .tools.prompts import SYSTEM_PROMPT
 
 
 class AgentLoopConf:
-    """AgentLoop settings; the default limits are the subject's MBPP ones."""
+    """AgentLoop settings; the default limits are the chat ones."""
 
     def __init__(
             self,
             llm: LLMProtocol | None = None,
             sandbox: SandboxProtocol | None = None,
             system_prompt: str = SYSTEM_PROMPT,
-            max_iterations: int = MBPP_MAX_ITERATIONS,
-            max_input_tokens: int | None = MBPP_MAX_INPUT_TOKENS,
-            max_output_tokens: int | None = MBPP_MAX_OUTPUT_TOKENS,
-            max_wall_time_seconds: float | None = MBPP_MAX_WALL_TIME_SECONDS,
+            max_iterations: int = CHAT_MAX_ITERATIONS,
+            max_input_tokens: int | None = CHAT_MAX_INPUT_TOKENS,
+            max_output_tokens: int | None = CHAT_MAX_OUTPUT_TOKENS,
+            max_wall_time_seconds: float | None = CHAT_MAX_WALL_TIME_SECONDS,
             api_url: str | None = None,
             api_url_override: str | None = None,
-            deadline: float | None = None,
     ):
         from llm import default_model, make_llm
         from src.sandbox import Sandbox
@@ -44,21 +40,3 @@ class AgentLoopConf:
         self.max_input_tokens = max_input_tokens
         self.max_output_tokens = max_output_tokens
         self.max_wall_time_seconds = max_wall_time_seconds
-        self.deadline = deadline
-
-
-@dataclass
-class OutputParameter:
-    """Values that AgentLoop.build_output turns into a SolutionOutput."""
-
-    task_id: str
-    benchmark: str
-    success: bool
-    solution: str
-    iterations: int
-    total_requests: int
-    total_input_tokens: int
-    total_output_tokens: int
-    start: float
-    steps: list[StepMetrics]
-    message: str | None

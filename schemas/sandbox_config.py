@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -14,8 +14,13 @@ class SandboxConfig(BaseModel):
     max_open_files: int = 256
     max_processes: int = 4096
     allowed_directories: List[str] = Field(
-        default_factory=lambda: ["/testbed", "/tmp/agent"]
+        default_factory=lambda: ["/tmp/agent"]
     )
+    working_directory: Optional[str] = None
+    allow_network: bool = False
+    # False: no import, builtin, attribute, file, thread, process or
+    # resource restriction; only the timeout (and allow_network) remain.
+    restricted: bool = True
 
     authorized_imports: List[str] = Field(
         default_factory=lambda: [

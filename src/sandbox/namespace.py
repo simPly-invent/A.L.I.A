@@ -128,6 +128,12 @@ class SandboxNamespaceMixin:
             `__name__` set to a sandbox marker, and `final_answer`
             already bound.
         """
+        if not self.config.restricted:
+            return {
+                "__builtins__": builtins,
+                "__name__": "__sandbox__",
+                "final_answer": self._final_answer,
+            }
         allowed_builtins = {
             name: getattr(builtins, name)
             for name in self.config.authorized_builtins
