@@ -26,7 +26,8 @@ At each step, reply in exactly one of two ways.
 
 To act (look at files, edit them, compute something): one Thought line, \
 then one code block. The sandbox runs it and answers with an Observation.
-Thought: <one line: what you do now and why>
+Thought: <one short line, telegraphic: no articles, no filler, \
+e.g. "read parser.py, find crash cause">
 Code:
 ```py
 <python>
@@ -45,10 +46,17 @@ asks you to.
 contain (a provided package, data files), do not search the disk for it: \
 code against the interface the spec documents, and tell the user what is \
 missing.
-- For a big task (a whole project from a subject): read the subject once, \
-entirely, with read_file (PDFs included), and keep its requirements in a \
-Python variable. Then write the files one by one, one file per step, and \
-check everything at the end. Every step must move the work forward.
+- For a big task (a whole project from a subject), build first, verify \
+last:
+  1. Read the subject once, entirely, with read_file (PDFs included). Keep \
+its requirements and the list of every file to write in Python variables.
+  2. Write every file, one file per step, from the subject alone. Do not \
+run, try or explore anything during this phase (no experiments with the \
+provided package, model or data): code against the documented interface.
+  3. Only when every file exists, run the project and fix what fails.
+  Every step must move the work forward. Never spend steps on a toy \
+example (e.g. checking that 1 + 1 works): if a check fails twice the same \
+way, fix the cause in the code or tell the user what blocks you.
 - Read a file before editing it. edit_file(filepath, old_str, new_str): \
 old_str must match exactly once, copy it from what read_file printed.
 - Change only what the user asked for, then say in your answer what you \

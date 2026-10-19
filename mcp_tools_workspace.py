@@ -14,10 +14,12 @@ import difflib
 import fnmatch
 import logging
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -45,11 +47,84 @@ RESULT_RE = re.compile(
     r'(?:.*?class="result__snippet"[^>]*>(.*?)</a>)?',
     re.S,
 )
+# Package manager -> install command, in detection order.
+INSTALL_COMMANDS = {
+    "brew": "brew install {}",
+    "apt-get": "sudo apt-get install -y {}",
+    "dnf": "sudo dnf install -y {}",
+    "yum": "sudo yum install -y {}",
+    "pacman": "sudo pacman -S --noconfirm {}",
+    "zypper": "sudo zypper install -y {}",
+    "apk": "sudo apk add {}",
+    "winget": "winget install {}",
+    "choco": "choco install {}",
+    "scoop": "scoop install {}",
+}
+# Program -> package name per manager, when it differs from the program.
+PROGRAM_PACKAGES = {
+    "pdftotext": {
+        "brew": "poppler", "apt-get": "poppler-utils",
+        "dnf": "poppler-utils", "yum": "poppler-utils",
+        "pacman": "poppler", "zypper": "poppler-tools",
+        "apk": "poppler-utils", "winget": "oschwartz10612.Poppler",
+        "choco": "poppler", "scoop": "poppler",
+    },
+    "rg": {"apt-get": "ripgrep", "dnf": "ripgrep", "yum": "ripgrep",
+           "pacman": "ripgrep", "zypper": "ripgrep", "apk": "ripgrep",
+           "brew": "ripgrep", "winget": "BurntSushi.ripgrep.MSVC",
+           "choco": "ripgrep", "scoop": "ripgrep"},
+}
+COMMAND_NOT_FOUND_RE = re.compile(
+    r"(?:^|: )([\w.+-]+): (?:command )?not found", re.M)
 SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head"})
 BLOCK_TAGS = frozenset({
     "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
     "pre", "section", "article", "table",
 })
+
+
+@lru_cache(maxsize=1)
+def package_manager() -> tuple[str, str | None]:
+    """(OS description, package manager found on this machine or None)."""
+    system = platform.system()
+    if system == "Darwin":
+        name = f"macOS {platform.mac_ver()[0]} ({platform.machine()})"
+        return name, "brew" if shutil.which("brew") else None
+    if system == "Linux":
+        try:
+            release = platform.freedesktop_os_release()
+            name = release.get("PRETTY_NAME", "Linux")
+        except OSError:
+            name = "Linux"
+    else:
+        name = f"{system} {platform.release()}"
+    name += f" ({platform.machine()})"
+    for manager in INSTALL_COMMANDS:
+        if manager != "brew" and shutil.which(manager):
+            return name, manager
+    return name, "brew" if shutil.which("brew") else None
+
+
+def install_hint(program: str) -> str:
+    """Error for a missing `program`, with the install command of this OS.
+
+    The command is only suggested: the model must ask the user before
+    running it.
+    """
+    system, manager = package_manager()
+    message = f"Error: {program} is not installed on this machine ({system})."
+    packages = PROGRAM_PACKAGES.get(program, {})
+    if manager is None:
+        if system.startswith("macOS"):
+            return (f"{message} Homebrew is missing too: suggest to the user "
+                    "to install it from https://brew.sh, then "
+                    f"`brew install {packages.get('brew', program)}`.")
+        return (f"{message} No known package manager was found: ask the "
+                "user how to install it.")
+    package = packages.get(manager, program)
+    command = INSTALL_COMMANDS[manager].format(package)
+    return (f"{message} Install command for this machine: `{command}`. "
+            "Ask the user before running it.")
 
 
 class TextExtractor(HTMLParser):
@@ -241,9 +316,7 @@ class MCPServerWorkspace:
                 capture_output=True, timeout=self.timeout_timer, check=False,
             )
         except FileNotFoundError:
-            raise ValueError(
-                "Error: pdftotext is not installed (package poppler-utils)."
-            ) from None
+            raise ValueError(install_hint("pdftotext")) from None
         except subprocess.TimeoutExpired:
             raise ValueError(
                 f"Error: {self._relative(path)}: pdftotext timed out."
@@ -599,6 +672,8 @@ class MCPServerWorkspace:
             )
         except subprocess.TimeoutExpired:
             return f"Error: command timed out after {self.timeout_timer} s."
+        except FileNotFoundError:
+            return install_hint(argv[0])
         except OSError as e:
             return f"Error: {e}"
         parts: list[str] = []
@@ -609,6 +684,11 @@ class MCPServerWorkspace:
             parts.append(f"---- stderr ----\n{self._truncate(stderr)}")
         if proc.returncode != 0:
             parts.append(f"(exit code {proc.returncode})")
+        if proc.returncode == 127 and proc.stderr:
+            missing = COMMAND_NOT_FOUND_RE.search(
+                proc.stderr.decode(errors="replace"))
+            if missing:
+                parts.append(install_hint(missing.group(1)))
         return "\n".join(parts)
 
 

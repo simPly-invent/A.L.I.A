@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from llm import TokenRotator, make_llm, spec_for_model
+from llm import TokenRotator, UsageTracker, make_llm, spec_for_model
 from schemas import (
     STOP_SEQUENCES,
     AgentLoopConf,
@@ -31,14 +31,16 @@ from schemas.tools.limits import (
     MAX_WAITS,
     MAX_LIMITS_CHARS,
     MAX_LIST_CHARS,
+    MAX_LITERAL_CHARS,
     MAX_OBS_CHARS,
+    MAX_OLD_CODE_CHARS,
     MAX_EMPTY_RESPONSES,
     MAX_TOKENS_PER_REQUEST,
     PAUSE_BEFORE_ABORT_SECONDS,
     FALLBACK_STATUSES,
     REQUEST_TIMEOUT_SECONDS,
 )
-from schemas.models_config import AUTHORIZED_LLM
+from schemas.models_config import AUTHORIZED_LLM, MODEL_RATE_LIMITS
 from schemas.tools.tools_agent import (
     DEBUG_FALLBACK,
     NO_FALLBACK,
@@ -105,10 +107,40 @@ def compact_manual(manual: str, max_chars: int = MAX_LIMITS_CHARS,
     return f"{limits}\n\n{tools}" if tools else limits
 
 
+STRING_LITERAL = re.compile(
+    r'("""|\'\'\')(.*?)\1|(["\'])((?:\\.|(?!\3)[^\\\n])*)\3', re.DOTALL)
+
+
+def shorten_code(text: str, max_literal: int = MAX_LITERAL_CHARS,
+                 max_chars: int = MAX_OLD_CODE_CHARS) -> str:
+    """An old step of the model, with its long strings elided.
+
+    The bulk of a step is the content it passed to write_file or
+    edit_file: the file is on disk, so the history only needs the call. The
+    Thought line comes first and survives the final cut.
+    """
+    def elide(match: re.Match) -> str:
+        quote = match.group(1) or match.group(3)
+        body = match.group(2) if match.group(1) else match.group(4)
+        if len(body) <= max_literal:
+            return match.group(0)
+        return f"{quote}<{len(body)} chars elided>{quote}"
+
+    text = STRING_LITERAL.sub(elide, text)
+    if len(text) > max_chars:
+        cut = len(text) - max_chars
+        text = f"{text[:max_chars]}\n[... {cut} chars truncated]"
+    return text
+
+
 def truncate_history(messages: list[dict],
                      last_iter: int = INTACT_TURNS,
                      max_obs_chars: int = MAX_OBS_CHARS) -> list[dict]:
-    """Keep the task and the last turns intact, shorten older observations."""
+    """Keep the task and the last turns intact, shorten older steps.
+
+    Older observations keep their first `max_obs_chars`; older model
+    steps keep their Thought and calls, without the long strings.
+    """
     task, rest = messages[0], messages[1:]
     kept = max(last_iter, 1) * 2
     older, recent = rest[:-kept], rest[-kept:]
@@ -123,6 +155,8 @@ def truncate_history(messages: list[dict],
                 "content": f"{text[:max_obs_chars]}\n[... {cut} chars "
                            "truncated]",
             }
+        elif message["role"] == "assistant":
+            message = {**message, "content": shorten_code(text)}
         view.append(message)
     return view + recent
 
@@ -179,6 +213,14 @@ def rate_limit_detail(response: httpx.Response) -> str:
     return " ".join(parts)
 
 
+def minute_limit(response: httpx.Response) -> tuple[str, int] | None:
+    """("rpm" | "tpm", limit) when a 429 names a per-minute limit."""
+    match = LIMIT_KIND.search(response.text)
+    if match is None or match.group(2).upper() not in ("RPM", "TPM"):
+        return None
+    return match.group(2).lower(), int(match.group(3))
+
+
 def request_too_large(response: httpx.Response) -> bool:
     """True when the request alone exceeds the per-minute limit."""
     match = LIMIT_KIND.search(response.text)
@@ -213,6 +255,9 @@ class AgentLoop:
         self.task = ""
         self.system_prompt = conf.system_prompt
         self.deadline_at = float("inf")
+        # Last x-ratelimit-* headers per key: {kind: (remaining, reset_at)}
+        self.quotas: dict[str, dict[str, tuple[int, float | None]]] = {}
+        self.usage = UsageTracker(MODEL_RATE_LIMITS)
 
     def switch_model(self, model: str) -> None:
         """Replace the LLM, its model name and its URL together.
@@ -274,6 +319,69 @@ class AgentLoop:
         self.handover = True
         show_switch(status, self.conf.model_name, self.conf.api_url)
 
+    def key_id(self) -> str:
+        """The active key and model: limits are counted per key and model.
+        """
+        key_env = self.conf.llm.api_key_env
+        return (f"{key_env}#{self.rotator.position(key_env)[0]}"
+                f"|{self.conf.model_name}")
+
+    def request_tokens(self, view: list[dict]) -> int:
+        """Estimated input tokens of a request carrying `view`."""
+        return (len(self.system_prompt)
+                + sum(len(m["content"]) for m in view)) // CHARS_PER_TOKEN
+
+    def record_quota(self, result: LLMResult) -> None:
+        """Remember what the provider says is left for the active key."""
+        if not result.rate_limits:
+            return
+        now = time.monotonic()
+        self.quotas[self.key_id()] = {
+            kind: (remaining, now + reset if reset is not None else None)
+            for kind, (remaining, reset) in result.rate_limits.items()}
+
+    def quota_wait(self, needed: int) -> float:
+        """Seconds until the headers say the active key can take `needed`.
+
+        A token limit is short when it cannot hold the request's input; a
+        request limit when nothing is left. Only limits with a known reset
+        count: without one there is nothing to wait for.
+        """
+        quota = self.quotas.get(self.key_id())
+        if not quota:
+            return 0.0
+        now = time.monotonic()
+        wait = 0.0
+        for kind, (remaining, reset_at) in quota.items():
+            short = remaining < (needed if "tokens" in kind else 1)
+            if short and reset_at is not None and reset_at > now:
+                wait = max(wait, reset_at - now)
+        return wait
+
+    def anticipate_limits(self, view: list[dict]) -> None:
+        """Avoid a foreseeable 429: wait briefly or rotate the key.
+
+        Two sources: the provider's last x-ratelimit headers, and the local
+        count of the last minute against the known limits (for providers
+        that send no headers). A short wait is spent on the same key; a
+        long one (a daily limit) moves to the next key. With no other key
+        the request goes out and the usual 429 handling takes over.
+        """
+        needed = self.request_tokens(view)
+        wait = max(self.quota_wait(needed),
+                   self.usage.wait(self.key_id(), self.conf.model_name,
+                                   needed))
+        if wait <= 0:
+            return
+        key_env = self.conf.llm.api_key_env
+        if wait <= MAX_RETRY_AFTER_SECONDS and self.time_left() > wait:
+            show_wait("quota", wait, self.conf.model_name, "anticipation")
+            time.sleep(wait)
+            self.quotas.pop(self.key_id(), None)
+        elif self.rotator.next_key(key_env):
+            show_key_rotation(*self.rotator.position(key_env),
+                              self.conf.model_name, "quota", "anticipation")
+
     def ask_model(self, step: int, messages: list[dict], start: float,
                   used_in: int, used_out: int) -> tuple:
         """Send one step's request, retrying through keys and models.
@@ -286,10 +394,15 @@ class AgentLoop:
         step_in = step_out = 0
         while True:
             self.check_budget(start, used_in + step_in, used_out + step_out)
+            self.anticipate_limits(view)
+            slot = self.key_id()
             try:
                 request_start = time.monotonic()
                 self.total_requests += 1
                 result = self.send(view, used_out + step_out)
+                self.record_quota(result)
+                self.usage.record(slot, result.input_tokens
+                                  + result.output_tokens)
                 elapsed_ms = (time.monotonic() - request_start) * 1000
                 step_in += result.input_tokens
                 step_out += result.output_tokens
@@ -308,6 +421,13 @@ class AgentLoop:
                 return result, step_in, step_out, retries, elapsed_ms
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
+                if status == 429:
+                    self.usage.record(slot, 0)
+                    limit = minute_limit(error.response)
+                    if limit is not None:
+                        self.usage.learn(slot, *limit)
+                    else:
+                        self.usage.learn_from_usage(slot)
                 too_large = status == 413 or (
                     status == 429 and request_too_large(error.response))
                 if too_large and self.shrink_request(error.response, view):
@@ -375,13 +495,17 @@ class AgentLoop:
         Called when step `step` is about to be sent, so that step still
         counts as available.
         """
-        steps_left = self.conf.max_iterations - step + 1
+        max_steps = self.conf.max_iterations
+        steps_left = (None if max_steps is None
+                      else max_steps - step + 1)
         limit = self.conf.max_input_tokens
         low_tokens = (limit is not None
                       and used_in >= limit * LAST_CALL_TOKEN_RATIO)
-        if steps_left > LAST_CALL_STEPS and not low_tokens:
+        low_steps = steps_left is not None and steps_left <= LAST_CALL_STEPS
+        if not low_steps and not low_tokens:
             return ""
-        return "\n" + LAST_CALL_MESSAGE.format(left=steps_left)
+        left = steps_left if steps_left is not None else "a few"
+        return "\n" + LAST_CALL_MESSAGE.format(left=left)
 
     def shrink_request(self, response: httpx.Response,
                        view: list[dict]) -> bool:

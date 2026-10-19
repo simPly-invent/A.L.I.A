@@ -7,6 +7,7 @@ line.
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -41,10 +42,12 @@ try:
 except ImportError:
     pass
 
+FORK_SAFETY_ENV = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
 HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
 /check [on|off] verifie le resultat contre la demande avant de finir
+/confirm [on|off] demande ton accord avant chaque etape de l'agent
 /diff [chemin] ce que freecode a modifie depuis le lancement
 /model [nom]   affiche ou change le modele
 /models        liste les modeles autorises
@@ -71,6 +74,11 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--no-network", action="store_true",
                         help="cut the sandbox from the internet and drop "
                              "the web tools")
+    parser.add_argument("--confirm", action="store_true",
+                        help="ask before running each step of the agent")
+    parser.add_argument("--plain", action="store_true",
+                        help="line-based interface instead of the "
+                             "full-screen one")
     args = parser.parse_args()
     if not args.root.is_dir():
         parser.error(f"--root: not a directory: {args.root}")
@@ -120,6 +128,19 @@ def read_message() -> str:
     return "\n".join(lines).strip()
 
 
+def approve_step(code: str) -> str | None:
+    """Ask before running `code`: None runs it, a string refuses it."""
+    print("\n".join(f"  > {line}" for line in code.splitlines()))
+    try:
+        reply = input("executer ? [Entree = oui, n = non, ou une consigne] ")
+    except EOFError:
+        return ""
+    reply = reply.strip()
+    if reply.lower() in ("", "o", "oui", "y", "yes"):
+        return None
+    return "" if reply.lower() in ("n", "non", "no") else reply
+
+
 def run_command(session: ChatSession, line: str) -> bool:
     """Handle a /command; return False when the user wants to quit."""
     name, _, arg = line.partition(" ")
@@ -135,6 +156,10 @@ def run_command(session: ChatSession, line: str) -> bool:
         if arg in ("on", "off"):
             session.check_work = arg == "on"
         print(f"verification : {'on' if session.check_work else 'off'}")
+    elif name == "/confirm":
+        if arg in ("on", "off"):
+            session.confirm_steps = arg == "on"
+        print(f"confirmation : {'on' if session.confirm_steps else 'off'}")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")
@@ -211,12 +236,34 @@ def main() -> None:
             max_output_tokens=CHAT_LIMITS["output"],
             max_wall_time_seconds=CHAT_LIMITS["wall_time"],
         )
-        repl(ChatSession(conf, args.root, use_tools=not args.no_tools))
+        session = ChatSession(conf, args.root, use_tools=not args.no_tools)
+        session.confirm_steps = args.confirm
+        if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            session.approve = approve_step
+            repl(session)
+        else:
+            from .tui import run_tui
+            run_tui(session)
     finally:
         sandbox.close()
 
 
+def ensure_fork_safe() -> None:
+    """Restart once on macOS with the Objective-C fork check disabled.
+
+    The sandbox forks its workers; on macOS a forked child that touches a
+    system framework (proxy lookup, DNS) aborts unless this variable is
+    set when the process starts, so setting it later is not enough.
+    """
+    if (sys.platform == "darwin"
+            and os.environ.get(FORK_SAFETY_ENV) != "YES"):
+        os.environ[FORK_SAFETY_ENV] = "YES"
+        os.execv(sys.executable,
+                 [sys.executable, "-m", "agent_chat", *sys.argv[1:]])
+
+
 def entry() -> None:
+    ensure_fork_safe()
     run_cli(main)
 
 

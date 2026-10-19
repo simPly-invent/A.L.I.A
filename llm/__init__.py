@@ -15,6 +15,7 @@ from .registry import (
     spec_for_model,
 )
 from .rotator import TokenRotator
+from .usage import UsageTracker
 
 __all__ = [
     "DEFAULT_MAX_TOKENS",
@@ -24,6 +25,7 @@ __all__ = [
     "OpenAICompatibleProvider",
     "ProviderSpec",
     "TokenRotator",
+    "UsageTracker",
     "default_model",
     "has_api_key",
     "make_llm",

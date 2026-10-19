@@ -9,8 +9,10 @@ so a long conversation does not drag every old observation along.
 
 from __future__ import annotations
 
+import itertools
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -57,6 +59,20 @@ STALL_MESSAGE = (
     "exploring: write the next file now, or answer the user with what "
     "blocks you.]"
 )
+STALL_ANSWER_MESSAGE = (
+    "\n[Still no file changed after {steps} steps. Do not run more code: "
+    "answer the user now with what you did and what blocks you.]"
+)
+LOOP_MESSAGE = (
+    "\n[This step repeats an earlier one with the same result: you are "
+    "going in circles. Change your approach, or answer the user with what "
+    "blocks you.]"
+)
+REFUSED_MESSAGE = (
+    "[The user refused to run this step.{reason} Do not run it again as "
+    "is: change your approach, or answer the user to ask what to do.]"
+)
+ONLY_FINAL_ANSWER = re.compile(r"\s*final_answer\(.*\)\s*", re.DOTALL)
 
 
 def changes_files(code: str, calls: list[str]) -> bool:
@@ -107,6 +123,10 @@ class ChatSession(AgentLoop):
         self.root = root
         self.use_tools = use_tools
         self.check_work = True
+        self.confirm_steps = False
+        # Asked before each step when confirm_steps is on: gets the code,
+        # returns None to run it or a refusal reason ("" for none).
+        self.approve: Callable[[str], str | None] | None = None
         self.preferred_model = conf.model_name
         self.history: list[dict] = []
         self.session_in = self.session_out = 0
@@ -147,6 +167,20 @@ class ChatSession(AgentLoop):
             return plain_text(text) or None
         return None
 
+    def execute(self, text: str) -> tuple[str, str, str | None]:
+        """Run the step, after the user's approval in confirm mode."""
+        extracted = extract_code(text)
+        if (self.confirm_steps and self.approve is not None
+                and extracted is not None
+                and not ONLY_FINAL_ANSWER.fullmatch(extracted.code)):
+            refusal = self.approve(extracted.code)
+            if refusal is not None:
+                reason = (f" Their instruction: {refusal.rstrip('.')}."
+                          if refusal.strip() else "")
+                return (extracted.code,
+                        REFUSED_MESSAGE.format(reason=reason), None)
+        return super().execute(text)
+
     def start_turn(self, text: str) -> None:
         """Reset the per-turn state of the loop: deadline, fallbacks."""
         limit = self.conf.max_wall_time_seconds
@@ -182,8 +216,13 @@ class ChatSession(AgentLoop):
         ran_code = False
         checks = 0
         idle_steps = 0
+        stall_warnings = 0
+        seen_steps: set[tuple[str, str]] = set()
         try:
-            for step in range(1, self.conf.max_iterations + 1):
+            limit = self.conf.max_iterations
+            steps = (itertools.count(1) if limit is None
+                     else range(1, limit + 1))
+            for step in steps:
                 result, step_in, step_out, _, _ = self.ask_model(
                     step, messages, start, used_in, used_out)
                 used_in += step_in
@@ -196,11 +235,25 @@ class ChatSession(AgentLoop):
                     calls = tool_calls(code, self.tool_names)
                     actions += calls
                     ran_code = ran_code or bool(code)
-                    idle_steps = (0 if changes_files(code, calls)
-                                  else idle_steps + 1)
+                    key = (" ".join(code.split()), observation)
+                    if key in seen_steps:
+                        observation += LOOP_MESSAGE
+                    seen_steps.add(key)
+                    if changes_files(code, calls):
+                        idle_steps = stall_warnings = 0
+                    else:
+                        idle_steps += 1
                     if idle_steps >= CHAT_STALL_STEPS:
-                        observation += STALL_MESSAGE.format(steps=idle_steps)
+                        stall_warnings += 1
                         idle_steps = 0
+                        steps_idle = stall_warnings * CHAT_STALL_STEPS
+                        if stall_warnings > 2:
+                            answer = (f"[turn stopped: {steps_idle} steps "
+                                      "without changing any file]")
+                            break
+                        message = (STALL_MESSAGE if stall_warnings == 1
+                                   else STALL_ANSWER_MESSAGE)
+                        observation += message.format(steps=steps_idle)
                 if answer is not None:
                     if answer.lstrip().startswith(VERIFIED):
                         answer = answer.lstrip()[len(VERIFIED):].strip()
@@ -227,7 +280,7 @@ class ChatSession(AgentLoop):
                      "content": f"Observation:\n{observation}"},
                 ]
             else:
-                raise MaxIterationsError(self.conf.max_iterations)
+                raise MaxIterationsError(limit or 0)
         except AgentLoopError as error:
             answer = f"[turn stopped: {error}]"
         except httpx.HTTPError as error:

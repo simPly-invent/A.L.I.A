@@ -9,6 +9,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "dill>=0.3",
     "mcp-types>=2.0.0",
+    "textual>=8.2.8",
 ]
 
 [project.scripts]

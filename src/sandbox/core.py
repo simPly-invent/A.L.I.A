@@ -18,9 +18,11 @@ import sys
 import tempfile
 import threading
 import time
+import multiprocessing
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
-from multiprocessing import Process, Queue
+from multiprocessing import Queue
+from multiprocessing.process import BaseProcess
 from queue import Empty
 from types import FrameType
 from typing import IO, Any
@@ -35,6 +37,10 @@ from src.mcp_sync_client import SyncMCPClient
 from .mcp_bridge import SandboxMCPBridgeMixin
 from .namespace import SandboxNamespaceMixin
 from .security import SandboxSecurityMixin
+
+# The worker must start with `fork`: `spawn` (the macOS default) pickles the
+# Sandbox, whose MCP client holds async generators that cannot be pickled.
+MP_CONTEXT = multiprocessing.get_context("fork")
 
 
 class Sandbox(
@@ -115,8 +121,8 @@ class Sandbox(
             )
             self._tool_param_names[tool.name] = list(properties.keys())
             self._tool_docs[tool.name] = tool.description or ""
-        self._mcp_requests: Queue[Any] = Queue()
-        self._mcp_responses: Queue[Any] = Queue()
+        self._mcp_requests: Queue[Any] = MP_CONTEXT.Queue()
+        self._mcp_responses: Queue[Any] = MP_CONTEXT.Queue()
         self._mcp_wait_total: float = 0.0
         self._mcp_active_since: float | None = None
         self._mcp_lock: threading.Lock = threading.Lock()
@@ -352,14 +358,14 @@ class Sandbox(
         if rslt_icns:
             return ExecutionResult(error=rslt_icns, duration_ms=0.0)
 
-        q: Queue[tuple[ExecutionResult, bytes]] = Queue()
+        q: Queue[tuple[ExecutionResult, bytes]] = MP_CONTEXT.Queue()
         with (
             tempfile.TemporaryFile(mode="w+", buffering=1) as temp_stderr,
             tempfile.TemporaryFile(mode="w+", buffering=1) as temp_stdout,
         ):
             self._mcp_wait_total = 0.0
             self.generation_nb += 1
-            p = Process(
+            p = MP_CONTEXT.Process(
                 target=self._worker,
                 args=(
                     code,
@@ -414,7 +420,7 @@ class Sandbox(
         return result
 
     def _wait_for_worker(
-        self, p: Process, q: Queue[tuple[ExecutionResult, bytes]]
+        self, p: BaseProcess, q: Queue[tuple[ExecutionResult, bytes]]
     ) -> tuple[bool, tuple[ExecutionResult, bytes] | None]:
         """Wait for the worker, enforcing the timeout net of MCP wait time.
 
@@ -465,7 +471,7 @@ class Sandbox(
         return False, received
 
     @staticmethod
-    def _kill_worker(p: Process) -> None:
+    def _kill_worker(p: BaseProcess) -> None:
         """Stop the worker: SIGTERM first, so it still reports its
         partial output, then SIGKILL."""
         p.terminate()

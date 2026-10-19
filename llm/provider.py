@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any
@@ -21,6 +22,50 @@ from schemas.tools.limits import (
 load_dotenv()
 
 DEFAULT_MAX_TOKENS = MAX_TOKENS_PER_REQUEST
+REMAINING_PREFIX = "x-ratelimit-remaining-"
+DURATION = re.compile(
+    r"^(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?$")
+
+
+def parse_duration(value: str) -> float | None:
+    """Seconds in a reset header: ``7.66s``, ``2m59.5s``, ``120ms``, ``32``.
+    """
+    value = value.strip()
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    match = DURATION.match(value)
+    if not value or match is None:
+        return None
+    hours, minutes, seconds, millis = match.groups()
+    return (int(hours or 0) * 3600 + int(minutes or 0) * 60
+            + float(seconds or 0) + float(millis or 0) / 1000)
+
+
+def rate_limits(headers: httpx.Headers) -> dict[str, tuple[int, float | None]]:
+    """Remaining quota and its reset delay, per limit the provider reports.
+
+    Groq sends ``x-ratelimit-remaining-tokens`` with
+    ``x-ratelimit-reset-tokens``; Mistral sends
+    ``x-ratelimit-remaining-tokens-minute`` without a reset, so a
+    ``-minute`` limit is assumed to reset within the minute.
+    """
+    limits = {}
+    for name, value in headers.items():
+        name = name.lower()
+        if not name.startswith(REMAINING_PREFIX):
+            continue
+        kind = name[len(REMAINING_PREFIX):]
+        try:
+            remaining = int(float(value))
+        except ValueError:
+            continue
+        reset = parse_duration(headers.get(f"x-ratelimit-reset-{kind}", ""))
+        if reset is None and kind.endswith("-minute"):
+            reset = 60.0
+        limits[kind] = (remaining, reset)
+    return limits
 
 
 def rejected_generation(response: httpx.Response) -> str | None:
@@ -147,6 +192,7 @@ class OpenAICompatibleProvider(LLMProvider):
             latency_ms=latency_ms,
             model_name=self.model,
             api_url=self.api_url,
+            rate_limits=rate_limits(response.headers),
         )
 
     def __repr__(self) -> str:

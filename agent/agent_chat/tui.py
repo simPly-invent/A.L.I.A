@@ -1,0 +1,960 @@
+"""Full-screen interface of freecode, modelled on the opencode TUI.
+
+A home screen (logo + prompt) turns into a session view on the first
+message: header with the session title and tokens, the conversation, the
+prompt box with the agent / model / provider line, and a footer with the
+project path. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
+opens the command palette, `/` completes commands, Esc twice interrupts.
+The agent turn runs in a worker thread; `display_func` events reach the UI
+through `set_listener`.
+"""
+from __future__ import annotations
+
+import ctypes
+import random
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from rich.syntax import Syntax
+from rich.text import Text
+from textual import events, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Center, Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.theme import Theme
+from textual.widget import Widget
+from textual.widgets import Input, Markdown, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
+
+from llm import PROVIDERS
+from schemas.models_config import AUTHORIZED_LLM
+from src.agent_loop import provider_name
+from src.chat_session import ChatSession, tool_calls
+from src.display_func import clip_lines, set_listener
+
+VERSION = "0.1.0"
+
+BACKGROUND = "#0a0a0a"
+PANEL = "#141414"
+ELEMENT = "#1e1e1e"
+TEXT = "#eeeeee"
+MUTED = "#808080"
+SUBTLE = "#3c3c3c"
+BORDER = "#484848"
+PRIMARY = "#fab283"
+SECONDARY = "#5c9cf5"
+ACCENT = "#9d7cd8"
+ERROR = "#e06c75"
+WARNING = "#f5a742"
+SUCCESS = "#7fd88f"
+INFO = "#56b6c2"
+
+AGENTS = {True: ("Build", SECONDARY), False: ("Chat", ACCENT)}
+
+LOGO_FREE = ["█▀▀▀ █▀▀█ █▀▀█ █▀▀█ ",
+             "█▀▀░ █▄▄▀ █▀▀▀ █▀▀▀ ",
+             "▀    ▀ ▀▀ ▀▀▀▀ ▀▀▀▀ "]
+LOGO_CODE = ["█▀▀▀ █▀▀█ █▀▀▄ █▀▀█",
+             "█░░░ █░░█ █░░█ █▀▀▀",
+             "▀▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀▀"]
+
+COMMANDS = [
+    ("/new", "nouvelle session"),
+    ("/models", "choisir le modele"),
+    ("/model_name", "affiche le modele utilise"),
+    ("/agent", "agent Build : lit et modifie les fichiers"),
+    ("/chat", "agent Chat : conversation sans outils"),
+    ("/check", "verification du resultat (on|off)"),
+    ("/confirm", "demande ton accord avant chaque etape (on|off)"),
+    ("/diff", "ce que freecode a modifie depuis le lancement"),
+    ("/keys", "rotation des cles API par provider"),
+    ("/tokens", "tokens consommes et taille de l'historique"),
+    ("/help", "liste des commandes"),
+    ("/exit", "quitter"),
+]
+ALIASES = {"/clear": "/new", "/quit": "/exit", "/model": "/models"}
+
+PLACEHOLDERS = [
+    'Ask anything... "Ajoute des tests pour le parser"',
+    'Ask anything... "Explique-moi ce projet"',
+    'Ask anything... "Corrige le TODO dans src/"',
+    'Ask anything... "Pourquoi ce test echoue ?"',
+]
+TIPS = [
+    ("Tab", " pour basculer entre les agents Build et Chat"),
+    ("Ctrl+P", " ouvre la palette de commandes"),
+    ("/models", " pour changer de modele"),
+    ("/diff", " montre ce que freecode a modifie"),
+    ("Shift+Enter", " ou Ctrl+J insere une nouvelle ligne"),
+    ("Esc Esc", " interrompt le tour en cours"),
+]
+TOOL_ICONS = [
+    (("read", "cat", "view", "get"), "→"),
+    (("write", "edit", "patch", "replace", "create"), "←"),
+    (("delete", "remove"), "✗"),
+    (("list", "glob", "find", "search", "grep", "tree"), "✱"),
+    (("run", "shell", "command", "bash"), "$"),
+    (("web", "fetch", "http", "url"), "%"),
+]
+ERROR_PREFIXES = ("[provider error", "[turn stopped", "[turn interrupted")
+SPINNER_WIDTH = 8
+INTERRUPT_WINDOW_SECONDS = 3.0
+STEP_OUTPUT_LINES = 6
+APPROVE_CODE_LINES = 30
+
+
+def blend(color: str, amount: float, base: str = BACKGROUND) -> str:
+    """`color` faded towards `base`: amount 1 keeps it, 0 gives `base`."""
+    rgb = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    back = [int(base[i:i + 2], 16) for i in (1, 3, 5)]
+    mixed = [round(b + (c - b) * amount) for c, b in zip(rgb, back)]
+    return "#" + "".join(f"{value:02x}" for value in mixed)
+
+
+def logo() -> Text:
+    """The freecode logo: `free` muted, `code` bright, shading dimmed."""
+    text = Text(justify="center")
+    for free, code in zip(LOGO_FREE, LOGO_CODE):
+        for part, color in ((free, MUTED), (code, TEXT)):
+            for char in part:
+                text.append(char, style=SUBTLE if char == "░" else
+                            f"bold {color}")
+        text.append("\n")
+    text.rstrip()
+    return text
+
+
+def keys_hint(*pairs: tuple[str, str]) -> Text:
+    """`key action` pairs, key in text color, action muted."""
+    text = Text(justify="right")
+    for i, (key, action) in enumerate(pairs):
+        if i:
+            text.append("  ")
+        text.append(key, style=TEXT)
+        text.append(f" {action}", style=MUTED)
+    return text
+
+
+def hide_models(text: str) -> str:
+    """`text` with the model names replaced: only /model_name shows them."""
+    for model in sorted(AUTHORIZED_LLM, key=len, reverse=True):
+        text = text.replace(model, "modele")
+    return text
+
+
+def tool_icon(name: str) -> str:
+    for words, icon in TOOL_ICONS:
+        if any(word in name for word in words):
+            return icon
+    return "⚙"
+
+
+def project_location(root: Path) -> str:
+    """`~/path:branch`, like the opencode footer."""
+    home = str(Path.home())
+    path = str(root)
+    if path.startswith(home):
+        path = "~" + path[len(home):]
+    try:
+        branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root,
+            capture_output=True, text=True, timeout=2, check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        branch = ""
+    return f"{path}:{branch}" if branch else path
+
+
+def interrupt_thread(thread_id: int) -> None:
+    """Raise KeyboardInterrupt in the thread running the agent turn."""
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread_id), ctypes.py_object(KeyboardInterrupt))
+
+
+class PromptInput(TextArea):
+    """Prompt text area: Enter sends, Shift+Enter / Ctrl+J add a line."""
+
+    class Submitted(Message):
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    def __init__(self, area: PromptArea) -> None:
+        super().__init__(placeholder=random.choice(PLACEHOLDERS),
+                         compact=True, soft_wrap=True, tab_behavior="focus")
+        self.area = area
+        self.history_index: int | None = None
+
+    async def _on_key(self, event: events.Key) -> None:
+        area = self.area
+        app: FreecodeApp = self.app  # type: ignore[assignment]
+        key = event.key
+        handled = True
+        if area.completing and key in ("up", "down"):
+            area.move_completion(-1 if key == "up" else 1)
+        elif area.completing and key in ("tab", "enter"):
+            area.accept_completion(run=key == "enter")
+        elif area.completing and key == "escape":
+            area.hide_completion()
+        elif key == "enter":
+            text = self.text.strip()
+            if text:
+                self.post_message(self.Submitted(text))
+        elif key in ("shift+enter", "ctrl+j"):
+            self.insert("\n")
+        elif key == "tab":
+            app.action_switch_agent()
+        elif key == "up" and self.cursor_location[0] == 0:
+            self.browse_history(-1)
+        elif (key == "down"
+              and self.cursor_location[0] == self.document.line_count - 1):
+            self.browse_history(1)
+        else:
+            handled = False
+        if handled:
+            event.stop()
+            event.prevent_default()
+            return
+        await super()._on_key(event)
+
+    def browse_history(self, step: int) -> None:
+        history: list[str] = self.app.prompt_history  # type: ignore
+        if not history:
+            return
+        index = (len(history) if self.history_index is None
+                 else self.history_index) + step
+        if index >= len(history):
+            self.history_index = None
+            self.load_text("")
+            return
+        self.history_index = max(index, 0)
+        self.load_text(history[self.history_index])
+        self.move_cursor(self.document.end)
+
+
+class PromptArea(Vertical):
+    """Completion list, prompt box (input + agent line) and key hints."""
+
+    def compose(self) -> ComposeResult:
+        yield OptionList(id="complete")
+        with Vertical(classes="box"):
+            yield PromptInput(self)
+            yield Static(classes="agentline")
+        with Horizontal(classes="hints"):
+            yield Static(classes="hint-left")
+            yield Static(classes="hint-right")
+
+    @property
+    def input(self) -> PromptInput:
+        return self.query_one(PromptInput)
+
+    @property
+    def completion(self) -> OptionList:
+        return self.query_one("#complete", OptionList)
+
+    @property
+    def completing(self) -> bool:
+        return self.completion.display
+
+    def on_mount(self) -> None:
+        self.completion.display = False
+        self.refresh_status()
+
+    def refresh_status(self) -> None:
+        app: FreecodeApp = self.app  # type: ignore[assignment]
+        session = app.session
+        name, color = AGENTS[session.use_tools]
+        self.query_one(".box").styles.border_left = ("outer", color)
+        line = Text()
+        line.append(name, style=f"bold {color}")
+        if session.confirm_steps:
+            line.append("  confirmation", style=WARNING)
+        self.query_one(".agentline", Static).update(line)
+        self.query_one(".hint-right", Static).update(
+            keys_hint(("tab", "switch agent"), ("ctrl+p", "commands")))
+        self.query_one(".hint-left", Static).update(app.busy_hint())
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        text = event.text_area.text
+        if text.startswith("/") and " " not in text and "\n" not in text:
+            matches = [(name, help_) for name, help_ in COMMANDS
+                       if name.startswith(text)]
+            if matches:
+                self.show_completion(matches)
+                return
+        self.hide_completion()
+
+    def show_completion(self, matches: list[tuple[str, str]]) -> None:
+        width = max(len(name) for name, _ in COMMANDS) + 3
+        options = []
+        for name, help_ in matches:
+            label = Text(name.ljust(width), style=TEXT)
+            label.append(help_, style=MUTED)
+            options.append(Option(label, id=name))
+        completion = self.completion
+        completion.clear_options()
+        completion.add_options(options)
+        completion.highlighted = 0
+        completion.display = True
+
+    def hide_completion(self) -> None:
+        self.completion.display = False
+
+    def move_completion(self, step: int) -> None:
+        completion = self.completion
+        if step < 0:
+            completion.action_cursor_up()
+        else:
+            completion.action_cursor_down()
+
+    def accept_completion(self, run: bool) -> None:
+        completion = self.completion
+        index = completion.highlighted
+        self.hide_completion()
+        if index is None:
+            return
+        name = completion.get_option_at_index(index).id or ""
+        if run:
+            self.input.load_text("")
+            self.input.post_message(PromptInput.Submitted(name))
+        else:
+            self.input.load_text(name + " ")
+            self.input.move_cursor(self.input.document.end)
+
+    def on_option_list_option_selected(
+            self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.accept_completion(run=True)
+
+
+class SelectDialog(ModalScreen[str | None]):
+    """opencode-style dialog: title, search field, filtered options."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss(None)", show=False),
+        Binding("up", "move(-1)", show=False),
+        Binding("down", "move(1)", show=False),
+    ]
+
+    def __init__(self, title: str,
+                 items: list[tuple[str | None, Text]]) -> None:
+        """`items`: (id, label); a None id is a group header."""
+        super().__init__()
+        self.title_text = title
+        self.items = items
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            with Horizontal(id="dialog-title"):
+                yield Static(Text(self.title_text, style=f"bold {TEXT}"))
+                yield Static(Text("esc", style=MUTED, justify="right"))
+            yield Input(placeholder="Search", compact=True)
+            yield OptionList()
+
+    def on_mount(self) -> None:
+        self.fill("")
+
+    def fill(self, query: str) -> None:
+        options = self.query_one(OptionList)
+        options.clear_options()
+        query = query.lower()
+        pending_header: Option | None = None
+        first: int | None = None
+        for item_id, label in self.items:
+            if item_id is None:
+                pending_header = Option(label, disabled=True)
+                continue
+            if query and query not in label.plain.lower():
+                continue
+            if pending_header is not None:
+                options.add_option(pending_header)
+                pending_header = None
+            options.add_option(Option(label, id=item_id))
+            if first is None:
+                first = options.option_count - 1
+        options.highlighted = first
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.fill(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        options = self.query_one(OptionList)
+        if options.highlighted is not None:
+            self.dismiss(options.get_option_at_index(options.highlighted).id)
+
+    def on_option_list_option_selected(
+            self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_move(self, step: int) -> None:
+        options = self.query_one(OptionList)
+        if step < 0:
+            options.action_cursor_up()
+        else:
+            options.action_cursor_down()
+
+
+class ApproveDialog(ModalScreen[str | None]):
+    """Step about to run: Enter runs it, a typed instruction or Esc refuses.
+    """
+
+    BINDINGS = [Binding("escape", "dismiss('')", show=False)]
+
+    def __init__(self, code: str) -> None:
+        super().__init__()
+        self.code = code
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            with Horizontal(id="dialog-title"):
+                yield Static(Text("Executer cette etape ?",
+                                  style=f"bold {TEXT}"))
+                yield Static(Text("esc refuse", style=MUTED, justify="right"))
+            with VerticalScroll(id="approve-code"):
+                yield Static(Syntax(
+                    clip_lines(self.code, APPROVE_CODE_LINES), "python",
+                    theme="monokai", background_color=ELEMENT,
+                    word_wrap=True))
+            yield Input(placeholder="Entree pour executer, ou une consigne "
+                        "pour refuser", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        reply = event.value.strip()
+        self.dismiss(reply or None)
+
+
+class FreecodeApp(App[None]):
+    """The freecode TUI."""
+
+    CSS = f"""
+    Screen {{ background: {BACKGROUND}; color: {TEXT}; layers: base; }}
+    #home {{ height: 1fr; align: center middle; }}
+    #logo {{ width: auto; height: 3; margin-bottom: 2; }}
+    #home PromptArea {{ width: 76; max-width: 100%; height: auto; }}
+    #tip {{ width: 76; max-width: 100%; margin-top: 1; padding: 0 2; }}
+    #session {{ height: 1fr; display: none; }}
+    #header {{ height: 1; margin: 1 2 0 2; padding: 0 2; background: {PANEL};
+              border-left: outer {BORDER}; height: 3; padding: 1 2; }}
+    #title {{ width: 1fr; }}
+    #stats {{ width: auto; }}
+    #messages {{ height: 1fr; padding: 1 2 0 2; scrollbar-size: 1 1;
+                scrollbar-color: {BORDER}; scrollbar-background: {BACKGROUND};
+                scrollbar-color-hover: {MUTED};
+                scrollbar-color-active: {MUTED}; }}
+    #session PromptArea {{ height: auto; margin: 0 2; }}
+    PromptArea #complete {{ height: auto; max-height: 10; background: {PANEL};
+                            border: none; padding: 0 1; margin-bottom: 0; }}
+    PromptArea .box {{ height: auto; background: {PANEL}; padding: 1 2; }}
+    PromptArea PromptInput {{ height: auto; max-height: 10;
+                              background: {PANEL}; border: none; padding: 0; }}
+    PromptArea PromptInput:focus {{ border: none; }}
+    PromptArea PromptInput .text-area--placeholder {{ color: {MUTED}; }}
+    PromptArea PromptInput .text-area--cursor-line {{ background: {PANEL}; }}
+    PromptArea .agentline {{ height: 1; margin-top: 1; }}
+    PromptArea .hints {{ height: 1; margin-top: 1; }}
+    PromptArea .hint-left {{ width: 1fr; }}
+    PromptArea .hint-right {{ width: auto; }}
+    #footer {{ height: 1; padding: 0 2; margin-top: 1; }}
+    #location {{ width: 1fr; color: {MUTED}; }}
+    #status {{ width: auto; }}
+    .user {{ background: {PANEL}; padding: 1 2; margin-bottom: 1; }}
+    .assistant {{ background: {BACKGROUND}; padding: 0 3; margin: 0; }}
+    .assistant MarkdownFence {{ background: {PANEL}; }}
+    .meta {{ padding: 0 3; margin-bottom: 1; }}
+    .tool {{ padding: 0 3; }}
+    .block {{ background: {PANEL}; padding: 1 2; margin: 0 3 1 3; }}
+    .notice {{ background: {PANEL}; padding: 0 2; margin: 0 3 1 3;
+               border-left: outer {WARNING}; }}
+    .error {{ background: {PANEL}; padding: 1 2; margin: 0 0 1 0;
+              border-left: outer {ERROR}; }}
+    .system {{ background: {PANEL}; padding: 1 2; margin-bottom: 1;
+               border-left: outer {BORDER}; }}
+    SelectDialog {{ align: center middle; background: rgba(0,0,0,0.6); }}
+    #dialog {{ width: 70; max-width: 90%; height: auto; max-height: 80%;
+              background: {PANEL}; padding: 1 2; }}
+    #dialog-title {{ height: 1; margin-bottom: 1; }}
+    #dialog-title Static {{ width: 1fr; }}
+    #dialog-title Static:last-child {{ width: auto; }}
+    OptionList {{ color: {TEXT}; }}
+    OptionList > .option-list--option-highlighted,
+    OptionList:focus > .option-list--option-highlighted {{
+        background: {PRIMARY}; color: {BACKGROUND}; text-style: bold; }}
+    #dialog Input {{ background: {PANEL}; margin-bottom: 1; padding: 0; }}
+    ApproveDialog {{ align: center middle; background: rgba(0,0,0,0.6); }}
+    #approve-code {{ height: auto; max-height: 24; margin-bottom: 1;
+                     background: {ELEMENT}; padding: 0 1; }}
+    #dialog OptionList {{ height: auto; max-height: 20; background: {PANEL};
+                         border: none; padding: 0; }}
+    """
+
+    BINDINGS = [
+        Binding("ctrl+p", "palette", show=False, priority=True),
+        Binding("ctrl+c", "ctrl_c", show=False, priority=True),
+        Binding("escape", "interrupt", show=False),
+        Binding("pageup", "scroll(-1)", show=False),
+        Binding("pagedown", "scroll(1)", show=False),
+        Binding("ctrl+n", "command('/new')", show=False),
+    ]
+
+    def __init__(self, session: ChatSession) -> None:
+        super().__init__()
+        self.session = session
+        self.prompt_history: list[str] = []
+        self.busy = False
+        self.turn_thread: int | None = None
+        self.turn_started = 0.0
+        self.turn_agent = AGENTS[True]
+        self.escape_at = 0.0
+        self.spinner_frame = 0
+        self.title_set = False
+        self.main_thread = threading.get_ident()
+        session.approve = self.approve_step
+
+    def compose(self) -> ComposeResult:
+        key, rest = random.choice(TIPS)
+        tip = Text()
+        tip.append("● ", style=WARNING)
+        tip.append("Tip ", style=f"bold {TEXT}")
+        tip.append(key, style=TEXT)
+        tip.append(rest, style=MUTED)
+        with Vertical(id="home"):
+            with Center():
+                yield Static(logo(), id="logo")
+            with Center():
+                yield PromptArea(id="home-prompt")
+            with Center():
+                yield Static(tip, id="tip")
+        with Vertical(id="session"):
+            with Horizontal(id="header"):
+                yield Static(id="title")
+                yield Static(id="stats")
+            yield VerticalScroll(id="messages")
+            yield PromptArea(id="session-prompt")
+        with Horizontal(id="footer"):
+            yield Static(project_location(self.session.root), id="location")
+            yield Static(id="status")
+
+    def on_mount(self) -> None:
+        self.register_theme(Theme(
+            name="opencode", primary=PRIMARY, secondary=SECONDARY,
+            accent=ACCENT, warning=WARNING, error=ERROR, success=SUCCESS,
+            foreground=TEXT, background=BACKGROUND, surface=PANEL,
+            panel=ELEMENT, dark=True))
+        self.theme = "opencode"
+        self.refresh_status()
+        self.query_one("#home-prompt", PromptArea).input.focus()
+        self.set_interval(0.08, self.tick)
+        set_listener(self.listener)
+
+    def on_unmount(self) -> None:
+        set_listener(None)
+
+    # -- layout -----------------------------------------------------------
+
+    @property
+    def in_session(self) -> bool:
+        return bool(self.query_one("#session").display)
+
+    @property
+    def messages(self) -> VerticalScroll:
+        return self.query_one("#messages", VerticalScroll)
+
+    def open_session(self) -> None:
+        if self.in_session:
+            return
+        self.query_one("#home").display = False
+        self.query_one("#session").display = True
+        self.query_one("#session-prompt", PromptArea).input.focus()
+
+    def close_session(self) -> None:
+        self.messages.remove_children()
+        self.title_set = False
+        self.query_one("#session").display = False
+        self.query_one("#home").display = True
+        self.query_one("#home-prompt", PromptArea).input.focus()
+
+    def add(self, *widgets: Widget) -> None:
+        self.open_session()
+        self.messages.mount(*widgets)
+        self.messages.scroll_end(animate=False)
+
+    def system(self, content: Any) -> None:
+        self.add(Static(content, classes="system"))
+
+    def error(self, text: str) -> None:
+        self.add(Static(Text(text, style=TEXT), classes="error"))
+
+    def refresh_status(self) -> None:
+        for area in self.query(PromptArea):
+            area.refresh_status()
+        session = self.session
+        tokens = session.session_in + session.session_out
+        stats = Text()
+        stats.append(f"{tokens:,}", style=TEXT)
+        stats.append(f"  ~{session.history_tokens():,} hist", style=MUTED)
+        stats.append("  ($0.00)", style=MUTED)
+        self.query_one("#stats", Static).update(stats)
+        status = Text()
+        status.append("⊙ ", style=SUCCESS)
+        status.append("1 MCP", style=TEXT)
+        status.append(f"   {VERSION}", style=MUTED)
+        self.query_one("#status", Static).update(status)
+
+    def set_title(self, text: str) -> None:
+        if self.title_set:
+            return
+        self.title_set = True
+        first = text.splitlines()[0]
+        if len(first) > 60:
+            first = first[:57] + "..."
+        title = Text()
+        title.append("# ", style=f"bold {MUTED}")
+        title.append(first, style=f"bold {TEXT}")
+        self.query_one("#title", Static).update(title)
+
+    # -- spinner and hints ------------------------------------------------
+
+    def busy_hint(self) -> Text:
+        if not self.busy:
+            return Text()
+        text = self.spinner()
+        text.append("  ")
+        if time.monotonic() - self.escape_at < INTERRUPT_WINDOW_SECONDS:
+            text.append("esc", style=WARNING)
+            text.append(" again to interrupt", style=WARNING)
+        else:
+            text.append("esc", style=TEXT)
+            text.append(" interrupt", style=MUTED)
+        return text
+
+    def spinner(self) -> Text:
+        """opencode's scanning blocks, in the agent color."""
+        span = SPINNER_WIDTH * 2 - 2
+        frame = self.spinner_frame % span
+        head = frame if frame < SPINNER_WIDTH else span - frame
+        forward = frame < SPINNER_WIDTH
+        color = self.turn_agent[1]
+        text = Text()
+        for cell in range(SPINNER_WIDTH):
+            distance = (head - cell) if forward else (cell - head)
+            if 0 <= distance < 4:
+                text.append("■", style=blend(color, 1 - distance * 0.25))
+            else:
+                text.append("⬝", style=SUBTLE)
+        return text
+
+    def tick(self) -> None:
+        if not self.busy:
+            return
+        self.spinner_frame += 1
+        hint = self.busy_hint()
+        for area in self.query(PromptArea):
+            area.query_one(".hint-left", Static).update(hint)
+
+    # -- input ------------------------------------------------------------
+
+    def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
+        text = event.text
+        for area in self.query(PromptArea):
+            area.input.load_text("")
+            area.input.history_index = None
+            area.hide_completion()
+        if not self.prompt_history or self.prompt_history[-1] != text:
+            self.prompt_history.append(text)
+        if text.startswith("/"):
+            self.action_command(text)
+            return
+        if self.busy:
+            self.notify("freecode travaille encore (esc pour interrompre)",
+                        severity="warning")
+            return
+        self.start_turn(text)
+
+    def action_command(self, line: str) -> None:
+        name, _, arg = line.strip().partition(" ")
+        name = ALIASES.get(name, name)
+        arg = arg.strip()
+        if name == "/exit":
+            self.exit()
+            return
+        if self.busy:
+            self.notify("attends la fin du tour (esc pour interrompre)",
+                        severity="warning")
+            return
+        session = self.session
+        if name == "/help":
+            self.action_palette()
+        elif name in ("/agent", "/chat"):
+            session.use_tools = name == "/agent"
+            self.refresh_status()
+        elif name == "/check":
+            if arg in ("on", "off"):
+                session.check_work = arg == "on"
+            self.notify(f"verification : "
+                        f"{'on' if session.check_work else 'off'}")
+        elif name == "/confirm":
+            if arg in ("on", "off"):
+                session.confirm_steps = arg == "on"
+            self.notify(f"confirmation : "
+                        f"{'on' if session.confirm_steps else 'off'}")
+            self.refresh_status()
+        elif name == "/diff":
+            self.show_diff(arg or None)
+        elif name == "/models":
+            if arg:
+                self.set_model(arg)
+            else:
+                self.pick_model()
+        elif name == "/model_name":
+            model = session.conf.model_name
+            text = Text(model, style=TEXT)
+            text.append(f"  {provider_name(model) or ''}", style=MUTED)
+            self.system(text)
+        elif name == "/keys":
+            text = Text()
+            for provider in PROVIDERS:
+                index, total = session.rotator.position(provider.api_key_env)
+                text.append(f"{provider.name:10}", style=TEXT)
+                text.append(f"cle {index}/{total}\n" if total
+                            else "aucune cle\n", style=MUTED)
+            text.rstrip()
+            self.system(text)
+        elif name == "/tokens":
+            self.system(Text(
+                f"session {session.session_in:,} "
+                f"in / {session.session_out:,} out  historique "
+                f"~{session.history_tokens():,} tokens", style=MUTED))
+        elif name == "/new":
+            session.clear()
+            session.session_in = session.session_out = 0
+            self.close_session()
+            self.refresh_status()
+        else:
+            self.notify(f"commande inconnue : {name}", severity="error")
+
+    def set_model(self, model: str) -> None:
+        if model not in AUTHORIZED_LLM:
+            self.notify(f"modele inconnu : {model}", severity="error")
+            return
+        session = self.session
+        session.switch_model(model)
+        session.preferred_model = model
+        session.rotator.reset_key(session.conf.llm.api_key_env)
+        self.refresh_status()
+
+    def pick_model(self) -> None:
+        items: list[tuple[str | None, Text]] = []
+        current = self.session.conf.model_name
+        for provider in PROVIDERS:
+            models = [m for m in AUTHORIZED_LLM if m in provider.models]
+            if not models:
+                continue
+            items.append((None, Text(provider.name.capitalize(),
+                                     style=f"bold {ACCENT}")))
+            for model in models:
+                label = Text("● " if model == current else "  ",
+                             style=PRIMARY)
+                label.append(model)
+                items.append((model, label))
+
+        def chosen(model: str | None) -> None:
+            if model:
+                self.set_model(model)
+
+        self.push_screen(SelectDialog("Select model", items), chosen)
+
+    def action_palette(self) -> None:
+        width = max(len(name) for name, _ in COMMANDS) + 3
+        items: list[tuple[str | None, Text]] = [
+            (None, Text("Session", style=f"bold {ACCENT}"))]
+        for name, help_ in COMMANDS:
+            label = Text((help_[0].upper() + help_[1:]).ljust(44))
+            label.append(name.ljust(width), style=MUTED)
+            items.append((name, label))
+
+        def chosen(name: str | None) -> None:
+            if name:
+                self.action_command(name)
+
+        self.push_screen(SelectDialog("Commands", items), chosen)
+
+    def action_switch_agent(self) -> None:
+        if self.busy:
+            self.notify("attends la fin du tour pour changer d'agent",
+                        severity="warning")
+            return
+        self.session.use_tools = not self.session.use_tools
+        self.refresh_status()
+
+    def action_ctrl_c(self) -> None:
+        focused = self.focused
+        if isinstance(focused, PromptInput) and focused.text:
+            focused.load_text("")
+            return
+        if self.busy:
+            self.action_interrupt()
+            return
+        self.exit()
+
+    def action_interrupt(self) -> None:
+        if not self.busy or self.turn_thread is None:
+            return
+        now = time.monotonic()
+        if now - self.escape_at < INTERRUPT_WINDOW_SECONDS:
+            interrupt_thread(self.turn_thread)
+            self.escape_at = 0.0
+        else:
+            self.escape_at = now
+
+    def action_scroll(self, step: int) -> None:
+        if step < 0:
+            self.messages.scroll_page_up()
+        else:
+            self.messages.scroll_page_down()
+
+    # -- agent turn -------------------------------------------------------
+
+    def start_turn(self, text: str) -> None:
+        self.open_session()
+        self.set_title(text)
+        self.turn_agent = AGENTS[self.session.use_tools]
+        user = Static(Text(text, style=TEXT), classes="user")
+        user.styles.border_left = ("outer", self.turn_agent[1])
+        self.add(user)
+        self.busy = True
+        self.turn_started = time.monotonic()
+        self.refresh_status()
+        self.run_turn(text)
+
+    @work(thread=True, exclusive=True, group="turn")
+    def run_turn(self, text: str) -> None:
+        self.turn_thread = threading.get_ident()
+        try:
+            answer = self.session.turn(text)
+        except BaseException as error:  # noqa: BLE001
+            answer = ("[turn interrupted]"
+                      if isinstance(error, KeyboardInterrupt)
+                      else f"[turn stopped: {error}]")
+        finally:
+            self.turn_thread = None
+        self.call_from_thread(self.finish_turn, answer)
+
+    def finish_turn(self, answer: str) -> None:
+        self.busy = False
+        elapsed = time.monotonic() - self.turn_started
+        if answer.startswith(ERROR_PREFIXES):
+            self.error(hide_models(answer.strip("[]")))
+        else:
+            self.add(Markdown(answer, classes="assistant"))
+        name, color = self.turn_agent
+        meta = Text()
+        meta.append("▣ ", style=color)
+        meta.append(name, style=TEXT)
+        meta.append(f" · {elapsed:.1f}s", style=MUTED)
+        self.add(Static(meta, classes="meta"))
+        self.refresh_status()
+
+    def approve_step(self, code: str) -> str | None:
+        """Called from the turn thread: wait for the user's decision.
+
+        Polls the event so Esc Esc can still interrupt the turn; the dialog
+        is then closed as a refusal.
+        """
+        done = threading.Event()
+        reply: list[str | None] = [""]
+        dialog = ApproveDialog(code)
+
+        def chosen(value: str | None) -> None:
+            reply[0] = value
+            done.set()
+
+        self.call_from_thread(self.push_screen, dialog, chosen)
+        try:
+            while not done.wait(0.1):
+                pass
+        except KeyboardInterrupt:
+            if not done.is_set():
+                self.call_from_thread(dialog.dismiss, "")
+            raise
+        return reply[0]
+
+    def listener(self, kind: str, data: dict[str, Any]) -> None:
+        if threading.get_ident() == self.main_thread:
+            self.on_agent_event(kind, data)
+        else:
+            self.call_from_thread(self.on_agent_event, kind, data)
+
+    def on_agent_event(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "step":
+            self.show_step(data["code"], data["observation"])
+        elif kind == "check":
+            text = Text()
+            text.append("◇ ", style=INFO)
+            text.append(f"Verification {data['check']}/{data['total']}",
+                        style=TEXT)
+            text.append(" : le resultat correspond-il a la demande ?",
+                        style=MUTED)
+            self.add(Static(text, classes="tool"))
+        elif kind == "switch":
+            self.add(Static(Text(
+                f"{data['status']} -> bascule sur un autre modele",
+                style=MUTED), classes="notice"))
+            self.refresh_status()
+        elif kind == "error":
+            self.error(hide_models(data["text"]))
+        else:
+            self.add(Static(Text(hide_models(data["text"]), style=MUTED),
+                            classes="notice"))
+
+    def show_step(self, code: str, observation: str) -> None:
+        calls = tool_calls(code, self.session.tool_names)
+        widgets: list[Widget] = []
+        for call in calls:
+            name, _, args = call.partition("(")
+            line = Text()
+            line.append(f"{tool_icon(name)} ", style=MUTED)
+            line.append(name, style=TEXT)
+            line.append(f" {args.rstrip(')')}", style=MUTED)
+            widgets.append(Static(line, classes="tool"))
+        failed = "Traceback" in observation or "Error" in observation
+        raw = not calls and code.strip()
+        shell = any(tool_icon(call.partition("(")[0]) == "$"
+                    for call in calls)
+        if raw or shell or failed:
+            block = Text()
+            if raw:
+                block.append("$ ", style=MUTED)
+                block.append(clip_lines(code, STEP_OUTPUT_LINES),
+                             style=TEXT)
+                block.append("\n\n")
+            block.append(clip_lines(observation, STEP_OUTPUT_LINES),
+                         style=ERROR if failed else MUTED)
+            widgets.append(Static(block, classes="block"))
+        elif widgets:
+            widgets[-1].styles.margin = (0, 3, 1, 3)
+        if widgets:
+            self.add(*widgets)
+
+    @work(thread=True, exclusive=True, group="diff")
+    def show_diff(self, path: str | None) -> None:
+        result = self.session.conf.sandbox.execute(
+            f"print(session_diff(filepath={path!r}))")
+        if result.error:
+            self.call_from_thread(self.error, result.error)
+            return
+        diff = (result.stdout or "").strip() or "aucune modification"
+        self.call_from_thread(self.system, Syntax(
+            diff, "diff", theme="monokai", background_color=PANEL,
+            word_wrap=True))
+
+
+def run_tui(session: ChatSession) -> None:
+    FreecodeApp(session).run()

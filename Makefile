@@ -1,7 +1,7 @@
 MODEL ?= qwen/qwen3.8-27b
 ENV_FILE ?= $(CURDIR)/.env
-RC ?= $(HOME)/.$(notdir $(SHELL))rc
-FREECODE_ALIAS = alias freecode='uv run --project $(CURDIR) --env-file $(ENV_FILE) python -m agent_chat'
+RC ?= $(HOME)/.$(notdir $(shell echo $$SHELL))rc
+FREECODE_ALIAS = alias freecode='uv run --project $(CURDIR) --env-file $(ENV_FILE) freecode'
 
 install:
 	uv sync
@@ -26,7 +26,8 @@ keys:
 
 alias:
 	@touch $(RC)
-	@sed -i '/^alias \(openloi\|freecode\)=/d' $(RC)
+	@grep -vE '^alias (openloi|freecode)=' $(RC) > $(RC).tmp || true
+	@cat $(RC).tmp > $(RC) && rm -f $(RC).tmp
 	@echo "$(FREECODE_ALIAS)" >> $(RC)
 	@echo "Alias freecode ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
 
