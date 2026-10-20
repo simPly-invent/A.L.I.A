@@ -74,6 +74,11 @@ PROGRAM_PACKAGES = {
            "brew": "ripgrep", "winget": "BurntSushi.ripgrep.MSVC",
            "choco": "ripgrep", "scoop": "ripgrep"},
 }
+# One pip requirement: name, optional [extras], optional version specs.
+# No option (`--index-url`), path or URL can get through.
+REQUIREMENT_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?"
+    r"([<>=!~]=?[A-Za-z0-9.*+!_-]+(,[<>=!~]=?[A-Za-z0-9.*+!_-]+)*)?")
 COMMAND_NOT_FOUND_RE = re.compile(
     r"(?:^|: )([\w.+-]+): (?:command )?not found", re.M)
 SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head"})
@@ -605,7 +610,32 @@ class MCPServerWorkspace:
             return self._run(["bash", "-c", command]) or "(no output)"
 
     def register_web_tools(self) -> None:
-        """Register ``web_search`` and ``fetch_url``."""
+        """Register ``web_search``, ``fetch_url`` and ``install_package``."""
+
+        @self.mcp.tool()
+        def install_package(packages: str) -> str:
+            """Install Python packages the task needs, e.g. after an import
+            fails with ModuleNotFoundError. The user is asked to approve
+            first. They go into freecode's own Python: import them from the
+            next step on.
+
+            Args:
+                packages: pip requirements separated by spaces, e.g.
+                    ``"pandas"`` or ``"requests==2.32.3 rich"``.
+
+            Returns:
+                The installer's output, or an error message.
+            """
+            specs = packages.split()
+            bad = [spec for spec in specs
+                   if not REQUIREMENT_RE.fullmatch(spec)]
+            if not specs or bad:
+                return (f"Error: not a package requirement: "
+                        f"{' '.join(bad) or '(none)'}")
+            uv = shutil.which("uv")
+            argv = ([uv, "pip", "install", "--python", sys.executable]
+                    if uv else [sys.executable, "-m", "pip", "install"])
+            return self._run(argv + specs) or "(installed)"
 
         @self.mcp.tool()
         def web_search(query: str) -> str:

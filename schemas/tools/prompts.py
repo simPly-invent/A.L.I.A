@@ -57,6 +57,8 @@ provided package, model or data): code against the documented interface.
   Every step must move the work forward. Never spend steps on a toy \
 example (e.g. checking that 1 + 1 works): if a check fails twice the same \
 way, fix the cause in the code or tell the user what blocks you.
+- If an import fails because a Python package is missing, install it \
+with install_package(...) (the user approves) instead of working around it.
 - Read a file before editing it. edit_file(filepath, old_str, new_str): \
 old_str must match exactly once, copy it from what read_file printed.
 - Change only what the user asked for, then say in your answer what you \

@@ -53,6 +53,7 @@ HELP = """\
 /models        liste les modeles autorises
 /keys          position de la rotation des cles API par provider
 /tokens        tokens consommes et taille de l'historique
+/bench         rate limits par modele et modeles encore valides
 /clear         oublie la conversation
 /exit          quitte (ou Ctrl+D)
 Une ligne finissant par \\ continue sur la ligne suivante."""
@@ -184,6 +185,8 @@ def run_command(session: ChatSession, line: str) -> bool:
             index, total = session.rotator.position(provider.api_key_env)
             state = f"cle {index}/{total}" if total else "aucune cle"
             print(f"{provider.name:10} {state}")
+    elif name == "/bench":
+        print(session.bench())
     elif name == "/tokens":
         show_turn_stats(session.session_in, session.session_out,
                         session.conf.model_name, session.history_tokens())

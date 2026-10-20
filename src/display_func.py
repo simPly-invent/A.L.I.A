@@ -37,23 +37,6 @@ def show_llm_debug(
     err(f"  reponse        : {text[:200]}")
 
 
-def show_key_rotation(index: int, total: int, model: str,
-                      status: int | str, detail: str = "") -> None:
-    reason = f" [{detail}]" if detail else ""
-    if emit("notice", text=f"{status} rate limit{reason} -> token "
-            f"{index}/{total} sur {model}"):
-        return
-    err(f"{status} rate limit{reason} -> token {index}/{total} sur {model}")
-
-
-def show_wait(status: int | str, seconds: float, model: str,
-              reason: str = "NO_FALLBACK") -> None:
-    if emit("notice", text=f"{status} -> attente {seconds:.0f} s sur "
-            f"{model} ({reason})"):
-        return
-    err(f"{status} -> attente {seconds:.0f} s sur {model} ({reason})")
-
-
 def show_pause(seconds: float) -> None:
     if emit("notice", text=f"tous les modeles indisponibles -> pause "
             f"{seconds:.0f} s puis nouveau tour"):
@@ -63,9 +46,8 @@ def show_pause(seconds: float) -> None:
 
 
 def show_switch(status: int | str, model: str, api_url: str) -> None:
-    if emit("switch", status=status, model=model, api_url=api_url):
-        return
-    err(f"{status} -> bascule sur {model} ({api_url})")
+    """Silent: the TUI only refreshes its status bar, /bench has the rest."""
+    emit("switch", status=status, model=model, api_url=api_url)
 
 
 def show_error(msg: str) -> None:

@@ -10,6 +10,7 @@ running in this (the parent) process — see `mcp_bridge.py`.
 
 from __future__ import annotations
 
+import importlib
 import os
 import resource
 import signal
@@ -305,6 +306,8 @@ class Sandbox(
         result = ExecutionResult()
         with redirect_stdout(temp_stdout), redirect_stderr(temp_stderr):
             try:
+                # Finds a package installed since the parent last looked.
+                importlib.invalidate_caches()
                 self._install_audit_hook()
                 exec(code, namespace)
             except self._FinalAnswer as fa:

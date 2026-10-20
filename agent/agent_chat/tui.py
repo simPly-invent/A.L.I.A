@@ -74,6 +74,7 @@ COMMANDS = [
     ("/diff", "ce que freecode a modifie depuis le lancement"),
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
+    ("/bench", "rate limits par modele et modeles encore valides"),
     ("/help", "liste des commandes"),
     ("/exit", "quitter"),
 ]
@@ -103,6 +104,12 @@ TOOL_ICONS = [
 ]
 ERROR_PREFIXES = ("[provider error", "[turn stopped", "[turn interrupted")
 SPINNER_WIDTH = 8
+# Shown next to the spinner while the turn runs, one every WORD_SECONDS.
+THINKING_WORDS = [
+    "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
+    "Brewing", "Mijotage", "Cogitating", "Tinkering", "Deliberating",
+]
+WORD_SECONDS = 3.0
 INTERRUPT_WINDOW_SECONDS = 3.0
 STEP_OUTPUT_LINES = 6
 APPROVE_CODE_LINES = 30
@@ -514,6 +521,7 @@ class FreecodeApp(App[None]):
         self.turn_agent = AGENTS[True]
         self.escape_at = 0.0
         self.spinner_frame = 0
+        self.word_offset = 0
         self.title_set = False
         self.main_thread = threading.get_ident()
         session.approve = self.approve_step
@@ -626,6 +634,11 @@ class FreecodeApp(App[None]):
         if not self.busy:
             return Text()
         text = self.spinner()
+        elapsed = time.monotonic() - self.turn_started
+        word = THINKING_WORDS[(self.word_offset + int(elapsed // WORD_SECONDS))
+                              % len(THINKING_WORDS)]
+        text.append(f" {word}…", style=self.turn_agent[1])
+        text.append(f" ({int(elapsed)}s)", style=MUTED)
         text.append("  ")
         if time.monotonic() - self.escape_at < INTERRUPT_WINDOW_SECONDS:
             text.append("esc", style=WARNING)
@@ -727,6 +740,8 @@ class FreecodeApp(App[None]):
                             else "aucune cle\n", style=MUTED)
             text.rstrip()
             self.system(text)
+        elif name == "/bench":
+            self.system(Text(session.bench(), style=MUTED))
         elif name == "/tokens":
             self.system(Text(
                 f"session {session.session_in:,} "
@@ -831,6 +846,7 @@ class FreecodeApp(App[None]):
         self.add(user)
         self.busy = True
         self.turn_started = time.monotonic()
+        self.word_offset = random.randrange(len(THINKING_WORDS))
         self.refresh_status()
         self.run_turn(text)
 
@@ -904,9 +920,6 @@ class FreecodeApp(App[None]):
                         style=MUTED)
             self.add(Static(text, classes="tool"))
         elif kind == "switch":
-            self.add(Static(Text(
-                f"{data['status']} -> bascule sur un autre modele",
-                style=MUTED), classes="notice"))
             self.refresh_status()
         elif kind == "error":
             self.error(hide_models(data["text"]))

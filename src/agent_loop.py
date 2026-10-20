@@ -8,6 +8,7 @@ import time
 import httpx
 
 from llm import TokenRotator, UsageTracker, make_llm, spec_for_model
+from llm.registry import has_key
 from schemas import (
     STOP_SEQUENCES,
     AgentLoopConf,
@@ -47,11 +48,9 @@ from schemas.tools.tools_agent import (
 )
 
 from .display_func import (
-    show_key_rotation,
     show_llm_debug,
     show_pause,
     show_switch,
-    show_wait,
 )
 
 NO_CODE_MESSAGE = (
@@ -183,7 +182,6 @@ RETRY_IN = re.compile(r"try again in (?:(\d+)m(?!s))?(?:([\d.]+)s|([\d.]+)ms)")
 RETRY_DELAY = re.compile(r'"retryDelay":\s*"([\d.]+)s"')
 LIMIT_KIND = re.compile(r"on ([\w ]+\((\w+)\)): Limit (\d+), Used (\d+), "
                         r"Requested (\d+)")
-ORGANIZATION = re.compile(r"organization `([^`]+)`")
 
 
 def retry_after(response: httpx.Response) -> float | None:
@@ -200,17 +198,6 @@ def retry_after(response: httpx.Response) -> float | None:
     if match := RETRY_DELAY.search(text):
         return float(match.group(1))
     return None
-
-
-def rate_limit_detail(response: httpx.Response) -> str:
-    """Which limit a 429 hit, e.g. ``TPM 5800+3000/6000 org_01ab``."""
-    parts = []
-    if match := LIMIT_KIND.search(response.text):
-        _, kind, limit, used, requested = match.groups()
-        parts.append(f"{kind} {used}+{requested}/{limit}")
-    if match := ORGANIZATION.search(response.text):
-        parts.append(match.group(1))
-    return " ".join(parts)
 
 
 def minute_limit(response: httpx.Response) -> tuple[str, int] | None:
@@ -258,6 +245,10 @@ class AgentLoop:
         # Last x-ratelimit-* headers per key: {kind: (remaining, reset_at)}
         self.quotas: dict[str, dict[str, tuple[int, float | None]]] = {}
         self.usage = UsageTracker(MODEL_RATE_LIMITS)
+        # For /bench: 429s per model, and the models that gave up with
+        # their last status, until one of them answers again.
+        self.rate_limits: dict[str, int] = {}
+        self.down: dict[str, str] = {}
 
     def switch_model(self, model: str) -> None:
         """Replace the LLM, its model name and its URL together.
@@ -284,9 +275,6 @@ class AgentLoop:
         key_env = self.conf.llm.api_key_env
 
         if status == 429 and self.rotator.next_key(key_env):
-            detail = rate_limit_detail(response) if response else ""
-            show_key_rotation(*self.rotator.position(key_env), model, status,
-                              detail)
             return
 
         delay = retry_after(response) if response is not None else None
@@ -294,18 +282,17 @@ class AgentLoop:
                 and delay <= MAX_RETRY_AFTER_SECONDS
                 and self.waits < MAX_WAITS and self.time_left() > delay):
             self.waits += 1
-            show_wait(status, delay, model, "Retry-After")
             time.sleep(delay)
             return
 
         if NO_FALLBACK and self.waits < MAX_WAITS:
             self.waits += 1
-            show_wait(status, WAIT_SECONDS, model)
             time.sleep(min(WAIT_SECONDS, max(self.time_left(), 0)))
             self.rotator.reset_key(key_env)
             return
 
         self.exhausted.append(f"{model} ({status})")
+        self.down[model] = str(status)
         if (not self.fallback_models and not NO_FALLBACK and not self.paused
                 and self.time_left() > PAUSE_BEFORE_ABORT_SECONDS):
             self.paused = True
@@ -318,6 +305,30 @@ class AgentLoop:
         self.rotator.reset_key(self.conf.llm.api_key_env)
         self.handover = True
         show_switch(status, self.conf.model_name, self.conf.api_url)
+
+    def bench(self) -> str:
+        """Per model: 429s hit and state; then how many can still answer.
+
+        A model is valid when its provider has a key and it did not give
+        up (keys and waits exhausted) since it last answered.
+        """
+        width = max(len(model) for model in AUTHORIZED_LLM) + 2
+        lines = [f"{'modele':{width}}{'429':>5}  etat"]
+        valid = 0
+        for model in AUTHORIZED_LLM:
+            if not has_key(spec_for_model(model)):
+                state = "aucune cle"
+            elif model in self.down:
+                state = f"indisponible ({self.down[model]})"
+            else:
+                state = "ok"
+                valid += 1
+            if model == self.conf.model_name:
+                state += " (actif)"
+            lines.append(f"{model:{width}}"
+                         f"{self.rate_limits.get(model, 0):>5}  {state}")
+        lines.append(f"{valid}/{len(AUTHORIZED_LLM)} modeles valides")
+        return "\n".join(lines)
 
     def key_id(self) -> str:
         """The active key and model: limits are counted per key and model.
@@ -375,12 +386,10 @@ class AgentLoop:
             return
         key_env = self.conf.llm.api_key_env
         if wait <= MAX_RETRY_AFTER_SECONDS and self.time_left() > wait:
-            show_wait("quota", wait, self.conf.model_name, "anticipation")
             time.sleep(wait)
             self.quotas.pop(self.key_id(), None)
-        elif self.rotator.next_key(key_env):
-            show_key_rotation(*self.rotator.position(key_env),
-                              self.conf.model_name, "quota", "anticipation")
+        else:
+            self.rotator.next_key(key_env)
 
     def ask_model(self, step: int, messages: list[dict], start: float,
                   used_in: int, used_out: int) -> tuple:
@@ -417,11 +426,15 @@ class AgentLoop:
                 self.handover = False
                 self.paused = False
                 self.rotator.settle(self.conf.llm.api_key_env)
+                self.down.pop(self.conf.model_name, None)
                 self.context += result.text
                 return result, step_in, step_out, retries, elapsed_ms
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
                 if status == 429:
+                    model = self.conf.model_name
+                    self.rate_limits[model] = (
+                        self.rate_limits.get(model, 0) + 1)
                     self.usage.record(slot, 0)
                     limit = minute_limit(error.response)
                     if limit is not None:

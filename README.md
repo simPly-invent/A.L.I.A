@@ -59,6 +59,7 @@ In the chat:
 | `/models`      | list the allowed models                             |
 | `/keys`        | API key rotation per provider                       |
 | `/tokens`      | tokens used and history size                        |
+| `/bench`       | 429s per model, and how many models can still answer |
 | `/clear`       | forget the conversation                             |
 | `/exit`        | quit (or Ctrl+D)                                    |
 
@@ -113,6 +114,7 @@ the server's process, never in the sandbox.
 | `session_diff(filepath)` | diff of what freecode itself changed since it started (new and deleted files included, works outside git) |
 | `web_search(query)` | DuckDuckGo results: title, URL, snippet |
 | `fetch_url(url)` | visible text of a web page |
+| `install_package(packages)` | pip install into freecode's Python, after the user's approval (network only) |
 | `run_command(command)` | shell command in the project (`--allow-shell` only) |
 
 The sandbox can be tried without an LLM:

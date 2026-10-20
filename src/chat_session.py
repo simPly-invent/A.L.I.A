@@ -50,6 +50,8 @@ from .display_func import show_check, show_step
 
 MAX_ACTION_CHARS = 60
 WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
+# Any mention, so that an alias (`f = install_package`) is caught too.
+INSTALL_TOOL = re.compile(r"\binstall_package\b")
 WRITES_IN_CODE = re.compile(
     r"""\bopen\([^)]*['"][wax]b?\+?['"]|\.write_(?:text|bytes)\("""
     r"""|\bmkdir\b|\bcp\s|\bmv\s|\btouch\s"""
@@ -168,10 +170,18 @@ class ChatSession(AgentLoop):
         return None
 
     def execute(self, text: str) -> tuple[str, str, str | None]:
-        """Run the step, after the user's approval in confirm mode."""
+        """Run the step, after the user's approval in confirm mode.
+
+        A step installing packages is always approved first.
+        """
         extracted = extract_code(text)
-        if (self.confirm_steps and self.approve is not None
-                and extracted is not None
+        if extracted is None:
+            return super().execute(text)
+        installs = INSTALL_TOOL.search(extracted.code) is not None
+        if installs and self.approve is None:
+            return (extracted.code, REFUSED_MESSAGE.format(
+                reason=" No one can approve an install here."), None)
+        if ((installs or self.confirm_steps) and self.approve is not None
                 and not ONLY_FINAL_ANSWER.fullmatch(extracted.code)):
             refusal = self.approve(extracted.code)
             if refusal is not None:
