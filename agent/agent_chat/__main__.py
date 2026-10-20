@@ -48,7 +48,12 @@ HELP = """\
 /chat          mode chat: conversation sans outils (moins de tokens)
 /check [on|off] verifie le resultat contre la demande avant de finir
 /confirm [on|off] demande ton accord avant chaque etape de l'agent
+/commands [on|off] demande ton accord avant chaque commande systeme
+/allow [commande] liste ou ajoute une commande toujours autorisee
+/disallow commande retire une commande de la liste
+/diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
 /diff [chemin] ce que freecode a modifie depuis le lancement
+/undo          annule les modifications de fichiers du dernier tour
 /model [nom]   affiche ou change le modele
 /models        liste les modeles autorises
 /keys          position de la rotation des cles API par provider
@@ -66,7 +71,7 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--model-name", default=None)
     parser.add_argument("--provider-url", default=None)
     parser.add_argument("--allow-shell", action="store_true",
-                        help="give the model a run_command tool")
+                        help="run system commands without asking")
     parser.add_argument("--no-tools", action="store_true",
                         help="start in chat mode")
     parser.add_argument("--restricted", action="store_true",
@@ -96,12 +101,17 @@ def parse_chat_args() -> argparse.Namespace:
 
 
 def workspace_command(root: Path, allow_shell: bool,
-                      allow_network: bool) -> str:
-    """Shell command starting the workspace MCP server on `root`."""
+                      allow_network: bool, restricted: bool = False) -> str:
+    """Shell command starting the workspace MCP server on `root`.
+
+    A restricted sandbox cannot start processes, so it does not get
+    run_code either, unless the shell was explicitly allowed. run_command
+    is always there: the user approves each command.
+    """
     command = (f"{shlex.quote(sys.executable)} "
                f"{shlex.quote(str(WORKSPACE_MCP_SERVER))} "
                f"--root {shlex.quote(str(root))}")
-    command += " --allow-shell" if allow_shell else ""
+    command += " --no-run-code" if restricted and not allow_shell else ""
     return command + ("" if allow_network else " --no-network")
 
 
@@ -120,9 +130,15 @@ def sandbox_config(root: Path, allow_network: bool,
     return config
 
 
-def read_message() -> str:
-    """Read one message; a trailing backslash continues the line."""
+def read_message(suggestion: str = "") -> str:
+    """Read one message; a trailing backslash continues the line, and a
+    lone ">" sends the suggestion."""
+    if suggestion:
+        print(f"\n  suggestion : {suggestion}  (> pour l'envoyer)")
     lines = [input("\n> ")]
+    if suggestion and lines[0].strip() == ">":
+        print(f"> {suggestion}")
+        return suggestion
     while lines[-1].endswith("\\"):
         lines[-1] = lines[-1][:-1]
         lines.append(input("... "))
@@ -133,7 +149,8 @@ def approve_step(code: str) -> str | None:
     """Ask before running `code`: None runs it, a string refuses it."""
     print("\n".join(f"  > {line}" for line in code.splitlines()))
     try:
-        reply = input("executer ? [Entree = oui, n = non, ou une consigne] ")
+        reply = input("executer ? [Entree = oui, t = toujours autoriser ces "
+                      "commandes, n = non, ou une consigne] ")
     except EOFError:
         return ""
     reply = reply.strip()
@@ -161,6 +178,24 @@ def run_command(session: ChatSession, line: str) -> bool:
         if arg in ("on", "off"):
             session.confirm_steps = arg == "on"
         print(f"confirmation : {'on' if session.confirm_steps else 'off'}")
+    elif name == "/commands":
+        if arg in ("on", "off"):
+            session.confirm_commands = arg == "on"
+        print(f"accord pour les commandes : "
+              f"{'on' if session.confirm_commands else 'off'}")
+    elif name == "/allow":
+        if arg:
+            added = session.allowlist.add(arg)
+            print(f"{arg} : {'autorisee' if added else 'deja autorisee'}")
+        else:
+            print("\n".join(session.allowlist.prefixes) or "(liste vide)")
+    elif name == "/disallow":
+        removed = session.allowlist.remove(arg)
+        print(f"{arg} : {'retiree' if removed else 'pas dans la liste'}")
+    elif name == "/diagnostics":
+        if arg in ("on", "off"):
+            session.diagnostics = arg == "on"
+        print(f"diagnostics : {'on' if session.diagnostics else 'off'}")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")
@@ -168,6 +203,8 @@ def run_command(session: ChatSession, line: str) -> bool:
             show_error(result.error)
         else:
             show_diff(result.stdout or "")
+    elif name == "/undo":
+        print(session.undo())
     elif name == "/model":
         if not arg:
             print(f"{session.conf.model_name} ({session.conf.api_url})")
@@ -204,7 +241,7 @@ def repl(session: ChatSession) -> None:
           f"mode {mode} | /help pour les commandes")
     while True:
         try:
-            line = read_message()
+            line = read_message(session.suggestion)
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -224,7 +261,8 @@ def main() -> None:
     check_api_key()
     sandbox = Sandbox(
         command_stdio=workspace_command(args.root, args.allow_shell,
-                                        not args.no_network),
+                                        not args.no_network,
+                                        args.restricted),
         config=sandbox_config(args.root, not args.no_network,
                               args.restricted),
     )
@@ -241,6 +279,7 @@ def main() -> None:
         )
         session = ChatSession(conf, args.root, use_tools=not args.no_tools)
         session.confirm_steps = args.confirm
+        session.confirm_commands = not args.allow_shell
         if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
             session.approve = approve_step
             repl(session)

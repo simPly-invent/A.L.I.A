@@ -46,12 +46,32 @@ from schemas.tools.tools_agent import (
 )
 
 from .agent_loop import AgentLoop, compact_manual, truncate_history
+from .command_allowlist import (
+    ALWAYS_REPLIES,
+    COMMAND_SEPARATOR,
+    CommandAllowlist,
+    command_prefix,
+    literal_commands,
+)
 from .display_func import show_check, show_step
 
 MAX_ACTION_CHARS = 60
 WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
 # Any mention, so that an alias (`f = install_package`) is caught too.
 INSTALL_TOOL = re.compile(r"\binstall_package\b")
+# Code that can start a system command. A guard against surprises, not a
+# security boundary: --restricted is the one that blocks processes.
+SHELL_OUTSIDE_TOOL = (
+    r"\bsubprocess\b|\bpty\b|\bcreate_subprocess_\w+"
+    r"|\bos\s*\.\s*(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\b")
+SHELL_IN_CODE = re.compile(rf"\brun_command\b|{SHELL_OUTSIDE_TOOL}")
+# Commands the allowlist cannot see: they always need the approval.
+UNLISTED_SHELL = re.compile(SHELL_OUTSIDE_TOOL)
+DIAGNOSTICS_TOOL = "diagnostics"
+# Tools behind /undo, left out of the model's manual.
+INTERNAL_TOOLS = ("checkpoint", "undo")
+INTERNAL_TOOL_LINE = re.compile(
+    rf"^\s*- (?:{'|'.join(INTERNAL_TOOLS)})\(.*\n?", re.MULTILINE)
 WRITES_IN_CODE = re.compile(
     r"""\bopen\([^)]*['"][wax]b?\+?['"]|\.write_(?:text|bytes)\("""
     r"""|\bmkdir\b|\bcp\s|\bmv\s|\btouch\s"""
@@ -74,6 +94,10 @@ REFUSED_MESSAGE = (
     "[The user refused to run this step.{reason} Do not run it again as "
     "is: change your approach, or answer the user to ask what to do.]"
 )
+NEXT_LABEL = "Next"
+MAX_SUGGESTION_CHARS = 100
+# How far from the end of the answer the Next: line is looked for.
+SUGGESTION_TAIL_LINES = 3
 ONLY_FINAL_ANSWER = re.compile(r"\s*final_answer\(.*\)\s*", re.DOTALL)
 
 
@@ -102,6 +126,19 @@ def plain_text(text: str) -> str:
                      if read_label(line, "Thought") is None).strip()
 
 
+def split_suggestion(answer: str) -> tuple[str, str]:
+    """The answer without its closing `Next:` line, and that line's text
+    ("" when there is none)."""
+    lines = answer.rstrip().splitlines()
+    for i in range(len(lines) - 1,
+                   max(len(lines) - 1 - SUGGESTION_TAIL_LINES, -1), -1):
+        rest = read_label(lines[i].strip().lstrip("*_ "), NEXT_LABEL)
+        if rest is not None:
+            suggestion = rest.strip("*_ \"'`")[:MAX_SUGGESTION_CHARS]
+            return "\n".join(lines[:i] + lines[i + 1:]).rstrip(), suggestion
+    return answer, ""
+
+
 def tool_calls(code: str, tool_names: list[str]) -> list[str]:
     """Short `tool(args)` labels of the tools called in `code`."""
     if not tool_names:
@@ -126,16 +163,26 @@ class ChatSession(AgentLoop):
         self.use_tools = use_tools
         self.check_work = True
         self.confirm_steps = False
+        # A step that runs a system command needs the user's approval,
+        # unless the allowlist covers every command it runs.
+        self.confirm_commands = True
+        self.allowlist = CommandAllowlist()
+        # Append the checkers' report to the steps that edit files.
+        self.diagnostics = True
         # Asked before each step when confirm_steps is on: gets the code,
         # returns None to run it or a refusal reason ("" for none).
         self.approve: Callable[[str], str | None] | None = None
+        # The user's likely next request, from the last answer's Next: line.
+        self.suggestion = ""
         self.preferred_model = conf.model_name
         self.history: list[dict] = []
         self.session_in = self.session_out = 0
-        manual = conf.sandbox.get_manual()
+        manual = INTERNAL_TOOL_LINE.sub("", conf.sandbox.get_manual() or "")
         self.manual = compact_manual(manual) if manual else ""
-        self.tool_names: list[str] = list(
-            getattr(conf.sandbox, "tool_names", []))
+        all_tools: list[str] = list(getattr(conf.sandbox, "tool_names", []))
+        self.can_undo = all(name in all_tools for name in INTERNAL_TOOLS)
+        self.tool_names = [name for name in all_tools
+                           if name not in INTERNAL_TOOLS]
 
     def build_prompt(self) -> str:
         """System prompt of the current mode, manual included with tools."""
@@ -157,6 +204,7 @@ class ChatSession(AgentLoop):
     def clear(self) -> None:
         """Forget every past turn."""
         self.history = []
+        self.suggestion = ""
 
     def reply_to_user(self, text: str) -> str | None:
         """The answer in `text`, or None when it asks to run code."""
@@ -172,24 +220,72 @@ class ChatSession(AgentLoop):
     def execute(self, text: str) -> tuple[str, str, str | None]:
         """Run the step, after the user's approval in confirm mode.
 
-        A step installing packages is always approved first.
+        A step installing packages, or running a system command while
+        confirm_commands is on, is always approved first.
         """
         extracted = extract_code(text)
         if extracted is None:
             return super().execute(text)
         installs = INSTALL_TOOL.search(extracted.code) is not None
-        if installs and self.approve is None:
+        commands = (self.confirm_commands
+                    and self.needs_command_approval(extracted.code))
+        if (installs or commands) and self.approve is None:
+            what = "an install" if installs else "a system command"
             return (extracted.code, REFUSED_MESSAGE.format(
-                reason=" No one can approve an install here."), None)
-        if ((installs or self.confirm_steps) and self.approve is not None
+                reason=f" No one can approve {what} here."), None)
+        if ((installs or commands or self.confirm_steps)
+                and self.approve is not None
                 and not ONLY_FINAL_ANSWER.fullmatch(extracted.code)):
             refusal = self.approve(extracted.code)
+            if (refusal is not None
+                    and refusal.strip().lower() in ALWAYS_REPLIES):
+                self.allow_commands_of(extracted.code)
+                refusal = None
             if refusal is not None:
                 reason = (f" Their instruction: {refusal.rstrip('.')}."
                           if refusal.strip() else "")
                 return (extracted.code,
                         REFUSED_MESSAGE.format(reason=reason), None)
         return super().execute(text)
+
+    def needs_command_approval(self, code: str) -> bool:
+        """True when `code` runs a command the allowlist does not cover."""
+        if SHELL_IN_CODE.search(code) is None:
+            return False
+        if UNLISTED_SHELL.search(code):
+            return True
+        commands = literal_commands(code)
+        return commands is None or not all(
+            self.allowlist.allows(command) for command in commands)
+
+    def allow_commands_of(self, code: str) -> None:
+        """Always allow the commands `code` passes to run_command."""
+        for command in literal_commands(code) or []:
+            for part in COMMAND_SEPARATOR.split(command):
+                prefix = command_prefix(part)
+                if prefix is not None:
+                    self.allowlist.add(prefix)
+
+    def diagnostics_report(self) -> str:
+        """Checkers' report on the files written since the last one."""
+        if not self.diagnostics or DIAGNOSTICS_TOOL not in self.tool_names:
+            return ""
+        result = self.conf.sandbox.execute(f"print({DIAGNOSTICS_TOOL}())")
+        if result.error:
+            return ""
+        return (result.stdout or "").strip()
+
+    def checkpoint(self) -> None:
+        """Make the files this turn changed the next group /undo reverts."""
+        if self.can_undo:
+            self.conf.sandbox.execute("checkpoint()")
+
+    def undo(self) -> str:
+        """Put back the files the last turn changed; return what was done."""
+        if not self.can_undo:
+            return "undo n'est pas disponible avec ce serveur MCP"
+        result = self.conf.sandbox.execute("print(undo())")
+        return result.error or (result.stdout or "").strip()
 
     def start_turn(self, text: str) -> None:
         """Reset the per-turn state of the loop: deadline, fallbacks."""
@@ -224,6 +320,7 @@ class ChatSession(AgentLoop):
         actions: list[str] = []
         used_in = used_out = 0
         ran_code = False
+        wrote = False
         checks = 0
         idle_steps = 0
         stall_warnings = 0
@@ -241,8 +338,13 @@ class ChatSession(AgentLoop):
                 observation = ""
                 if answer is None:
                     code, observation, answer = self.execute(result.text)
-                    show_step(step, code, observation)
                     calls = tool_calls(code, self.tool_names)
+                    if any(call.startswith(WRITE_TOOLS) for call in calls):
+                        wrote = True
+                        report = self.diagnostics_report()
+                        if report:
+                            observation += f"\n{report}"
+                    show_step(step, code, observation)
                     actions += calls
                     ran_code = ran_code or bool(code)
                     key = (" ".join(code.split()), observation)
@@ -300,6 +402,9 @@ class ChatSession(AgentLoop):
         finally:
             self.session_in += used_in
             self.session_out += used_out
+        if wrote:
+            self.checkpoint()
+        answer, self.suggestion = split_suggestion(answer)
         self.remember(text, answer, actions)
         return answer
 

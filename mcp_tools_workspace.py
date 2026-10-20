@@ -12,13 +12,17 @@ import argparse
 import ast
 import difflib
 import fnmatch
+import json
 import logging
 import os
 import platform
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
@@ -26,6 +30,14 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 from mcp.server import MCPServer
+
+try:
+    import tomllib  # type: ignore[import-not-found,unused-ignore]
+except ModuleNotFoundError:  # Python 3.10: TOML is checked only with tomli
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -73,7 +85,90 @@ PROGRAM_PACKAGES = {
            "pacman": "ripgrep", "zypper": "ripgrep", "apk": "ripgrep",
            "brew": "ripgrep", "winget": "BurntSushi.ripgrep.MSVC",
            "choco": "ripgrep", "scoop": "ripgrep"},
+    "rustc": {"apt-get": "rustc", "dnf": "rust", "yum": "rust",
+              "pacman": "rust", "zypper": "rust", "apk": "rust",
+              "brew": "rust", "winget": "Rustlang.Rustup",
+              "choco": "rustup.install", "scoop": "rustup"},
+    "go": {"apt-get": "golang-go", "dnf": "golang", "yum": "golang",
+           "zypper": "go", "winget": "GoLang.Go", "choco": "golang"},
+    "javac": {"apt-get": "default-jdk", "dnf": "java-latest-openjdk-devel",
+              "yum": "java-latest-openjdk-devel", "pacman": "jdk-openjdk",
+              "zypper": "java-devel", "apk": "openjdk17", "brew": "openjdk",
+              "winget": "Microsoft.OpenJDK.21", "choco": "openjdk",
+              "scoop": "openjdk"},
+    "node": {"apt-get": "nodejs", "dnf": "nodejs", "yum": "nodejs",
+             "pacman": "nodejs", "zypper": "nodejs", "apk": "nodejs",
+             "winget": "OpenJS.NodeJS", "choco": "nodejs", "scoop": "nodejs"},
 }
+# Language -> (source suffixes, main file, compile argv or None, run argv),
+# run by run_code in a fresh temporary directory. In the compile argv,
+# "{sources}" expands to every file with one of the suffixes and "{flags}"
+# to the caller's extra flags; the first word may list fallback compilers.
+LANGUAGES: dict[str, tuple[tuple[str, ...], str, list[str] | None,
+                           list[str]]] = {
+    "c": ((".c",), "main.c",
+          ["gcc|clang|cc", "-std=c17", "-Wall", "-Wextra", "-g", "{flags}",
+           "-o", "main", "{sources}", "-lm"], ["./main"]),
+    "cpp": ((".cpp", ".cc", ".cxx"), "main.cpp",
+            ["g++|clang++", "-std=c++20", "-Wall", "-Wextra", "-g",
+             "{flags}", "-o", "main", "{sources}"], ["./main"]),
+    "rust": ((".rs",), "main.rs",
+             ["rustc", "--edition", "2021", "-g", "{flags}", "-o", "main",
+              "main.rs"], ["./main"]),
+    "go": ((".go",), "main.go",
+           ["go", "build", "{flags}", "-o", "main", "{sources}"], ["./main"]),
+    "java": ((".java",), "Main.java",
+             ["javac", "{flags}", "{sources}"], ["java", "Main"]),
+    "javascript": ((".js",), "main.js", None, ["node", "main.js"]),
+    "python": ((".py",), "main.py", None, [sys.executable, "main.py"]),
+    "bash": ((".sh",), "main.sh", None, ["bash", "main.sh"]),
+}
+LANGUAGE_ALIASES = {
+    "c++": "cpp", "cxx": "cpp", "rs": "rust", "golang": "go",
+    "js": "javascript", "node": "javascript", "py": "python",
+    "sh": "bash", "shell": "bash",
+}
+# Natively compiled programs get a memory cap; runtimes that reserve a lot
+# of virtual memory up front (JVM, V8, Go) would not even start under one.
+MEMORY_CAPPED = frozenset({"c", "cpp", "rust"})
+RUN_MEMORY_MB = 1024
+RUN_FILE_MB = 64
+DEFAULT_RUN_TIMEOUT = 10
+# Suffix -> checker commands, the first installed one wins. They print
+# nothing on a clean file. "{file}" is the file relative to the root,
+# "{includes}" the -I flags of a C/C++ project, "{tmp}" a scratch directory.
+# A first word may list fallbacks, as in LANGUAGES.
+C_CHECK = ["gcc|clang|cc", "-fsyntax-only", "-Wall", "-Wextra", "{includes}",
+           "{file}"]
+CPP_CHECK = ["g++|clang++", "-fsyntax-only", "-std=c++20", "-Wall", "-Wextra",
+             "{includes}", "{file}"]
+CHECKERS: dict[str, list[list[str]]] = {
+    ".py": [["ruff", "check", "-q", "--no-cache", "--output-format=concise",
+             "{file}"],
+            ["flake8", "--select=E9,F", "{file}"],
+            ["pyflakes", "{file}"]],
+    ".c": [C_CHECK], ".h": [C_CHECK],
+    ".cpp": [CPP_CHECK], ".cc": [CPP_CHECK], ".cxx": [CPP_CHECK],
+    ".hpp": [CPP_CHECK], ".hh": [CPP_CHECK],
+    ".rs": [["rustc", "--edition", "2021", "--crate-type", "lib",
+             "-A", "dead_code", "--error-format", "short",
+             "--emit", "metadata", "--out-dir", "{tmp}", "{file}"]],
+    ".go": [["go", "vet", "{file}"]],
+    ".java": [["javac", "-proc:none", "-d", "{tmp}", "{file}"]],
+    ".js": [["node", "--check", "{file}"]],
+    ".mjs": [["node", "--check", "{file}"]],
+    ".cjs": [["node", "--check", "{file}"]],
+    ".sh": [["shellcheck", "-f", "gcc", "{file}"], ["bash", "-n", "{file}"]],
+    ".bash": [["shellcheck", "-f", "gcc", "{file}"], ["bash", "-n", "{file}"]],
+}
+# Directories searched for headers, besides the file's own and the root.
+INCLUDE_DIRS = ("include", "includes", "inc")
+CHECKED_SUFFIXES = frozenset(CHECKERS) | {".json", ".toml"}
+# A checker's own stack trace (node --check), useless to the model.
+STACK_FRAME_RE = re.compile(r"\s+at .*(?:\binternal/|\bnode:)")
+DIAGNOSTIC_TIMEOUT = 60
+DIAGNOSTIC_LINES = 25
+MAX_CHECKED_FILES = 50
 # One pip requirement: name, optional [extras], optional version specs.
 # No option (`--index-url`), path or URL can get through.
 REQUIREMENT_RE = re.compile(
@@ -179,28 +274,37 @@ class MCPServerWorkspace:
     def __init__(
         self,
         root: Path,
-        allow_shell: bool = False,
         allow_network: bool = True,
+        allow_run_code: bool = True,
         timeout: int = 300,
         max_std_length: int = 10000,
     ):
         """Build the MCP server and register its tools.
 
+        ``run_command`` runs any shell command: the chat asks the user
+        before each step that calls it.
+
         Args:
             root: Directory the tools are confined to.
-            allow_shell: Also register ``run_command``, which runs any
-                shell command in `root`.
             allow_network: Also register ``web_search`` and ``fetch_url``.
+            allow_run_code: Also register ``run_code``, which compiles and
+                runs a C, C++, Rust, Go, Java, ... program.
             timeout: Wall-clock limit, in seconds, for one shell command.
             max_std_length: Maximum number of characters kept in a tool's
                 result before truncation.
         """
         self.root = root.resolve()
-        self.allow_shell = allow_shell
         self.allow_network = allow_network
+        self.allow_run_code = allow_run_code
         self.timeout_timer = timeout
         self.max_std_length = max_std_length
         self.originals: dict[Path, str | None] = {}
+        # Files written since the last diagnostics() call, in write order.
+        self.unchecked: dict[Path, None] = {}
+        # Content before the current turn changed them, then one group per
+        # past turn: path -> (content before, content after), for undo().
+        self.turn_changes: dict[Path, str | None] = {}
+        self.turns: list[dict[Path, tuple[str | None, str | None]]] = []
         self.mcp = MCPServer("Workspace-tools")
         self.register_tools()
         self.register_resources()
@@ -280,9 +384,55 @@ class MCPServerWorkspace:
             return UNREADABLE
 
     def _remember(self, path: Path) -> None:
-        """Keep the content `path` had before the first change to it."""
+        """Keep the content `path` had before its first change, in the
+        session and in the current turn."""
         if path not in self.originals:
             self.originals[path] = self._current_text(path)
+        if path not in self.turn_changes:
+            self.turn_changes[path] = self._current_text(path)
+
+    def _checkpoint(self) -> None:
+        """Close the current turn's group of changes."""
+        if self.turn_changes:
+            self.turns.append({
+                path: (before, self._current_text(path))
+                for path, before in self.turn_changes.items()
+            })
+            self.turn_changes = {}
+
+    def _undo(self) -> str:
+        """Put back the files of the last group, unless changed since."""
+        self._checkpoint()
+        if not self.turns:
+            return "Nothing to undo."
+        restored: list[str] = []
+        skipped: list[str] = []
+        for path, (before, after) in self.turns.pop().items():
+            relative = self._relative(path)
+            if UNREADABLE in (before, after):
+                skipped.append(f"{relative} (binary or too large)")
+                continue
+            if self._current_text(path) != after:
+                skipped.append(f"{relative} (changed since)")
+                continue
+            try:
+                if before is None:
+                    path.unlink(missing_ok=True)
+                    restored.append(f"{relative} (deleted)")
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(before)
+                    restored.append(relative)
+            except OSError as e:
+                skipped.append(f"{relative} ({e})")
+        lines = []
+        if restored:
+            lines.append(f"Restored: {', '.join(restored)}")
+        if skipped:
+            lines.append(f"Not restored: {', '.join(skipped)}")
+        if self.turns:
+            lines.append(f"{len(self.turns)} earlier turn(s) can be undone.")
+        return "\n".join(lines) or "Nothing to undo."
 
     def _session_diff(self, filepath: str | None) -> str:
         """Unified diff of the changes made through these tools."""
@@ -338,6 +488,7 @@ class MCPServerWorkspace:
         self._remember(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
+        self.unchecked[path] = None
         relative = self._relative(path)
         syntax_error = self._python_syntax_error(relative, content)
         if syntax_error:
@@ -365,11 +516,14 @@ class MCPServerWorkspace:
             edit_file: Replace an exact, unique string in a file.
             delete_file: Delete a file or a directory.
             session_diff: Diff of every change made through these tools.
+            diagnostics: Compiler and linter errors of the changed files.
             search_code: Regex search across the project.
             get_diff: Unified git diff of the uncommitted changes.
             web_search: Search the web (unless --no-network).
             fetch_url: Read a web page as text (unless --no-network).
-            run_command: Run a shell command (only with --allow-shell).
+            run_code: Compile and run a program (unless --no-run-code).
+            run_command: Run a shell command.
+            checkpoint, undo: Turn groups behind the user's /undo.
         """
 
         @self.mcp.tool()
@@ -591,15 +745,69 @@ class MCPServerWorkspace:
                 return str(e)
             return self._truncate(diff) or "(no change)"
 
+        @self.mcp.tool()
+        def checkpoint() -> str:
+            """Internal, called by freecode at the end of each turn: close
+            the group of changes the next undo() reverts. Do not call it.
+            """
+            self._checkpoint()
+            return ""
+
+        @self.mcp.tool()
+        def undo() -> str:
+            """Internal, behind the user's /undo: put back the files the
+            last turn wrote, edited or deleted. Do not call it.
+
+            Returns:
+                The files restored, and those left alone because they
+                changed since that turn.
+            """
+            return self._undo()
+
+        @self.mcp.tool()
+        def diagnostics(filepath: str | None = None) -> str:
+            """Errors and warnings of the language's checker: ruff or
+            flake8 (Python), gcc/g++ -fsyntax-only (C, C++), cargo check or
+            rustc (Rust), go vet, javac, node --check, shellcheck or bash -n,
+            and JSON/TOML parsing. freecode runs it after every step that
+            edits files and appends the result to the Observation.
+
+            Args:
+                filepath: A file or directory to check, relative to the
+                    project root. When None, every file written by
+                    write_file or edit_file since the last call.
+
+            Returns:
+                The problems found per file and the files found clean, or
+                "" when there was nothing to check.
+            """
+            if filepath is None:
+                paths = [path for path in self.unchecked if path.is_file()]
+                self.unchecked.clear()
+            else:
+                try:
+                    target = self._resolve(filepath)
+                except PermissionError as e:
+                    return str(e)
+                if not target.exists():
+                    return f"Error: {filepath} not found."
+                paths = self._walk(target) if target.is_dir() else [target]
+            paths = [path for path in paths
+                     if path.suffix.lower() in CHECKED_SUFFIXES]
+            return self._diagnostics(paths[:MAX_CHECKED_FILES])
+
         if self.allow_network:
             self.register_web_tools()
 
-        if not self.allow_shell:
-            return
+        if self.allow_run_code:
+            self.register_run_code()
 
         @self.mcp.tool()
         def run_command(command: str) -> str:
-            """Run a shell command from the project root.
+            """Run any shell command (make, git, a compiler, a package
+            manager, ...) from the project root. The user approves each
+            step that runs one. There is no terminal: a command must not
+            wait for input (use -y, and sudo -n or ask the user).
 
             Args:
                 command: The command, run with ``bash -c``.
@@ -608,6 +816,311 @@ class MCPServerWorkspace:
                 stdout, then stderr and the exit code when relevant.
             """
             return self._run(["bash", "-c", command]) or "(no output)"
+
+    def _diagnostics(self, paths: list[Path]) -> str:
+        """Report of every checker run on `paths`."""
+        problems: list[str] = []
+        clean: list[str] = []
+        unchecked: list[str] = []
+        # A crate or a package is checked as a whole: report it once.
+        reported: dict[str, str] = {}
+        for path in paths:
+            relative = self._relative(path)
+            report = self._check(path)
+            if report is None:
+                unchecked.append(relative)
+            elif report in reported:
+                problems.append(f"{relative}: same report as "
+                                f"{reported[report]}")
+            elif report:
+                reported[report] = relative
+                problems.append(f"{relative}:\n{report}")
+            else:
+                clean.append(relative)
+        parts = problems
+        if clean:
+            parts.append(f"No problem: {', '.join(clean)}")
+        if unchecked:
+            parts.append(f"No checker installed for: {', '.join(unchecked)}")
+        if not parts:
+            return ""
+        return self._truncate("Diagnostics:\n" + "\n".join(parts))
+
+    def _check(self, path: Path) -> str | None:
+        """Problems the checker of `path` reports: "" when clean, None when
+        no checker is known or installed for it."""
+        suffix = path.suffix.lower()
+        if suffix == ".toml" and tomllib is None:
+            return None
+        if suffix in (".json", ".toml"):
+            try:
+                text = self._read_text(path)
+                if suffix == ".json":
+                    json.loads(text)
+                else:
+                    tomllib.loads(text)
+            except (OSError, ValueError) as e:
+                return f"  {e}"
+            return ""
+        for command in CHECKERS.get(suffix, []):
+            with tempfile.TemporaryDirectory(prefix="freecode-check-") as tmp:
+                checker = self._checker_argv(command, path, Path(tmp))
+                if checker is None:
+                    continue
+                argv, cwd = checker
+                return self._run_checker(argv, cwd)
+        return None
+
+    def _checker_argv(self, command: list[str], path: Path,
+                      tmp: Path) -> tuple[list[str], Path] | None:
+        """Checker command for `path` and its directory, or None when the
+        program is not installed.
+
+        A Rust file of a Cargo crate is checked with ``cargo check`` and a
+        Go file of a module with ``go vet`` on its package, since alone it
+        would miss the rest of the crate or package.
+        """
+        project = self._project_dir(path)
+        if command[0] == "rustc" and project.get("Cargo.toml"):
+            command = ["cargo", "check", "-q", "--message-format=short"]
+            cwd = project["Cargo.toml"]
+        elif command[0] == "go" and project.get("go.mod"):
+            command = ["go", "vet", "."]
+            cwd = path.parent
+        else:
+            cwd = self.root
+        program = self._program(command[0])
+        if program is None:
+            return None
+        file = os.path.relpath(path, cwd)
+        argv = [program]
+        for word in command[1:]:
+            if word == "{includes}":
+                argv.extend(self._include_flags(path))
+            else:
+                argv.append(word.replace("{file}", file)
+                            .replace("{tmp}", str(tmp)))
+        return argv, cwd
+
+    def _project_dir(self, path: Path) -> dict[str, Path]:
+        """Nearest directory, up to the root, holding a Cargo.toml or a
+        go.mod, per marker file."""
+        found: dict[str, Path] = {}
+        for directory in path.parents:
+            for marker in ("Cargo.toml", "go.mod"):
+                if marker not in found and (directory / marker).is_file():
+                    found[marker] = directory
+            if directory == self.root:
+                break
+        return found
+
+    def _include_flags(self, path: Path) -> list[str]:
+        """-I flags for the file's directory, the root and its usual header
+        directories, so that a project's own headers are found."""
+        directories = [path.parent, self.root]
+        directories += [self.root / name for name in INCLUDE_DIRS
+                        if (self.root / name).is_dir()]
+        flags = []
+        for directory in dict.fromkeys(directories):
+            flags.append(f"-I{os.path.relpath(directory, self.root)}")
+        return flags
+
+    def _run_checker(self, argv: list[str], cwd: Path) -> str:
+        """Run one checker, return its output cut to DIAGNOSTIC_LINES."""
+        try:
+            proc = subprocess.run(argv, cwd=cwd, capture_output=True,
+                                  timeout=DIAGNOSTIC_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired:
+            return f"  {argv[0]} timed out after {DIAGNOSTIC_TIMEOUT} s."
+        except OSError as e:
+            return f"  {argv[0]}: {e}"
+        output = (proc.stdout + proc.stderr).decode(errors="replace")
+        output = output.replace(f"{self.root}{os.sep}", "").strip()
+        if not output:
+            return (f"  {argv[0]} failed (exit code {proc.returncode})"
+                    if proc.returncode != 0 else "")
+        lines = [line for line in output.splitlines()
+                 if not STACK_FRAME_RE.match(line)]
+        if len(lines) > DIAGNOSTIC_LINES:
+            lines = lines[:DIAGNOSTIC_LINES] + [
+                f"... +{len(lines) - DIAGNOSTIC_LINES} lines"]
+        return "\n".join(f"  {line}" for line in lines)
+
+    def register_run_code(self) -> None:
+        """Register ``run_code``, listing the toolchains found here."""
+        installed = [
+            language for language, (_, _, build, run) in LANGUAGES.items()
+            if self._program((build or run)[0]) is not None
+        ]
+        missing = sorted(set(LANGUAGES) - set(installed))
+        description = (
+            f"Compile and run a program written in one of: "
+            f"{', '.join(installed) or '(none)'}, in a fresh temporary "
+            "directory outside the project, and return the compiler's "
+            "warnings and errors, the program's stdout, stderr and exit "
+            "code (a crash such as a segfault is named). Use it to test C, "
+            "C++, Rust, Go, Java, ... code; to build the project itself, "
+            "run its own build command (make, cargo, ...) instead."
+            + (f" Not installed: {', '.join(missing)}." if missing else "")
+            + "\n\n"
+            "Args:\n"
+            "    language: c, cpp, rust, go, java, javascript, python or "
+            "bash.\n"
+            "    code: Source of the main file (main.c, main.rs, Main.java, "
+            "...).\n"
+            "    stdin: Text fed to the program's standard input.\n"
+            "    args: Command-line arguments, shell-quoted.\n"
+            "    flags: Extra compiler flags, e.g. \"-O2 "
+            "-fsanitize=address\".\n"
+            "    files: Other files next to the main one, {name: content} "
+            "(headers, modules, input files); sources are compiled too.\n"
+            "    timeout: Seconds the program may run (the build has its "
+            "own, longer limit).\n"
+        )
+
+        @self.mcp.tool(description=description)
+        def run_code(
+            language: str,
+            code: str,
+            stdin: str = "",
+            args: str = "",
+            flags: str = "",
+            files: dict[str, str] | None = None,
+            timeout: int = DEFAULT_RUN_TIMEOUT,
+        ) -> str:
+            name = language.strip().lower()
+            name = LANGUAGE_ALIASES.get(name, name)
+            if name not in LANGUAGES:
+                return (f"Error: unknown language {language!r}, choose from: "
+                        f"{', '.join(LANGUAGES)}.")
+            try:
+                extra_flags = shlex.split(flags)
+                program_args = shlex.split(args)
+            except ValueError as e:
+                return f"Error: cannot parse flags or args: {e}"
+            timeout = max(1, min(timeout, self.timeout_timer))
+            return self._run_code(name, code, files or {}, stdin,
+                                  program_args, extra_flags, timeout)
+
+    @staticmethod
+    def _program(candidates: str) -> str | None:
+        """First installed program of ``"gcc|clang|cc"``, else None.
+
+        freecode's own environment is searched too, for the Python linters
+        installed next to its interpreter.
+        """
+        own_bin = str(Path(sys.executable).parent)
+        for program in candidates.split("|"):
+            if program == sys.executable or shutil.which(program):
+                return program
+            if shutil.which(program, path=own_bin):
+                return str(Path(own_bin) / program)
+        return None
+
+    def _run_code(self, language: str, code: str, files: dict[str, str],
+                  stdin: str, args: list[str], flags: list[str],
+                  timeout: int) -> str:
+        """Write the sources to a temporary directory, build, then run."""
+        suffixes, main_file, build, run = LANGUAGES[language]
+        with tempfile.TemporaryDirectory(prefix="freecode-run-") as tmp:
+            workdir = Path(tmp).resolve()
+            for filename, content in {**files, main_file: code}.items():
+                path = (workdir / filename).resolve()
+                if workdir not in path.parents:
+                    return f"Error: {filename} is outside the build directory."
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            parts: list[str] = []
+            if build is not None:
+                argv = self._build_argv(build, workdir, suffixes, flags)
+                if argv is None:
+                    return install_hint(build[0].split("|")[0])
+                output, built = self._run_limited(
+                    argv, workdir, "", self.timeout_timer, None)
+                if output:
+                    parts.append(f"---- build ({argv[0]}) ----\n{output}")
+                if not built:
+                    parts.append("Build failed, the program did not run.")
+                    return "\n".join(parts)
+            elif self._program(run[0]) is None:
+                return install_hint(run[0])
+            memory = RUN_MEMORY_MB if language in MEMORY_CAPPED else None
+            output, _ = self._run_limited(run + args, workdir, stdin,
+                                          timeout, memory)
+            parts.append(f"---- run ----\n{output or '(no output)'}")
+            return "\n".join(parts)
+
+    def _build_argv(self, build: list[str], workdir: Path,
+                    suffixes: tuple[str, ...],
+                    flags: list[str]) -> list[str] | None:
+        """Compile command with its placeholders expanded, or None."""
+        compiler = self._program(build[0])
+        if compiler is None:
+            return None
+        sources = sorted(
+            str(path.relative_to(workdir)) for path in workdir.rglob("*")
+            if path.suffix in suffixes
+        )
+        argv = [compiler]
+        for word in build[1:]:
+            if word == "{sources}":
+                argv.extend(sources)
+            elif word == "{flags}":
+                argv.extend(flags)
+            else:
+                argv.append(word)
+        return argv
+
+    def _run_limited(self, argv: list[str], cwd: Path, stdin: str,
+                     timeout: int, memory_mb: int | None) -> tuple[str, bool]:
+        """Run `argv` under CPU, file-size and optional memory limits.
+
+        The command gets its own process group, killed entirely on timeout,
+        so a program that forks cannot outlive it.
+
+        Returns:
+            The folded output, and whether the command exited with 0.
+        """
+        limits = (f"ulimit -t {timeout + 1}; "
+                  f"ulimit -f {RUN_FILE_MB * 2048}; ulimit -c 0; ")
+        if memory_mb is not None:
+            limits += f"ulimit -v {memory_mb * 1024} 2>/dev/null; "
+        wrapped = ["sh", "-c", limits + 'exec "$@"', "sh", *argv]
+        try:
+            proc = subprocess.Popen(
+                wrapped, cwd=cwd, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as e:
+            return f"Error: {e}", False
+        try:
+            stdout, stderr = proc.communicate(stdin.encode(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+            parts = [self._fold(stdout, stderr)] if stdout or stderr else []
+            parts.append(f"Error: timed out after {timeout} s, killed.")
+            return "\n".join(parts), False
+        parts = [self._fold(stdout, stderr)] if stdout or stderr else []
+        if proc.returncode < 0:
+            name = signal.Signals(-proc.returncode).name
+            parts.append(f"(killed by {name})")
+        elif proc.returncode == 127:
+            parts.append(install_hint(argv[0]))
+        elif proc.returncode != 0:
+            parts.append(f"(exit code {proc.returncode})")
+        return "\n".join(parts), proc.returncode == 0
+
+    def _fold(self, stdout: bytes, stderr: bytes) -> str:
+        """stdout, then stderr under a header, both truncated."""
+        parts: list[str] = []
+        if stdout:
+            parts.append(self._truncate(stdout.decode(errors="replace")))
+        if stderr:
+            parts.append("---- stderr ----\n"
+                         + self._truncate(stderr.decode(errors="replace")))
+        return "\n".join(parts)
 
     def register_web_tools(self) -> None:
         """Register ``web_search``, ``fetch_url`` and ``install_package``."""
@@ -730,16 +1243,16 @@ if __name__ == "__main__":
         help="Project directory the tools are confined to (default: .).",
     )
     parser.add_argument(
-        "--allow-shell",
-        default=False,
-        action="store_true",
-        help="Register run_command, which runs any shell command.",
-    )
-    parser.add_argument(
         "--no-network",
         default=False,
         action="store_true",
         help="Do not register web_search and fetch_url.",
+    )
+    parser.add_argument(
+        "--no-run-code",
+        default=False,
+        action="store_true",
+        help="Do not register run_code, which compiles and runs programs.",
     )
     parser.add_argument(
         "--http",
@@ -765,8 +1278,8 @@ if __name__ == "__main__":
         print(f"Error: --root {args.root} is not a directory.",
               file=sys.stderr)
         sys.exit(1)
-    server = MCPServerWorkspace(root, allow_shell=args.allow_shell,
-                                allow_network=not args.no_network)
+    server = MCPServerWorkspace(root, allow_network=not args.no_network,
+                                allow_run_code=not args.no_run_code)
 
     if args.http:
         server.mcp.run("streamable-http", host=args.host, port=args.port)

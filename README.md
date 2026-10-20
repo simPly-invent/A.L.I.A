@@ -39,7 +39,7 @@ Mistral). Several keys of one provider go on one line, separated by commas: on a
 cd ~/some/project
 freecode                                # agent mode on the current directory
 freecode --model-name <model>           # see /models
-freecode --allow-shell                  # also give the model a run_command tool
+freecode --allow-shell                  # run system commands without asking first
 freecode --no-network                   # no internet, no web tools
 freecode --no-tools                     # plain chat, no file access
 freecode --root path/to/project         # another directory than the current one
@@ -55,6 +55,11 @@ In the chat:
 | `/chat`        | plain conversation, no tools (fewer tokens)         |
 | `/check [on\|off]` | verify the result against the request before finishing (default on) |
 | `/diff [path]` | colored diff of what freecode changed, no tokens used |
+| `/undo` | put back the files the last turn wrote, edited or deleted; repeat it to go further back. A file changed since that turn is left alone |
+| `/commands [on\|off]` | ask before each step that runs a system command (default on, off with `--allow-shell`) |
+| `/allow [command]` | list the commands that never ask (in `~/.config/freecode/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
+| `/disallow command` | remove a command from that list |
+| `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
 | `/model [name]`| show or change the model                            |
 | `/models`      | list the allowed models                             |
 | `/keys`        | API key rotation per provider                       |
@@ -115,7 +120,9 @@ the server's process, never in the sandbox.
 | `web_search(query)` | DuckDuckGo results: title, URL, snippet |
 | `fetch_url(url)` | visible text of a web page |
 | `install_package(packages)` | pip install into freecode's Python, after the user's approval (network only) |
-| `run_command(command)` | shell command in the project (`--allow-shell` only) |
+| `run_code(language, code, stdin, args, flags, files, timeout)` | compile and run a C, C++, Rust, Go, Java, JavaScript, Python or Bash program in a temporary directory, with CPU, file-size and (native code) memory limits; the build log, output, exit code or crash signal come back (not with `--restricted`, unless `--allow-shell`) |
+| `run_command(command)` | any shell command in the project; the user approves each step that runs a command (`run_command`, `subprocess`, `os.system`), unless `--allow-shell` or `/commands off` |
+| `diagnostics(filepath)` | errors and warnings of the file's checker: ruff/flake8, gcc/g++ `-fsyntax-only`, `cargo check`/rustc, `go vet`, javac, `node --check`, shellcheck/`bash -n`, JSON/TOML parsing. Run automatically after every step that edits files, its report appended to the Observation (`/diagnostics off` to stop) |
 
 The sandbox can be tried without an LLM:
 

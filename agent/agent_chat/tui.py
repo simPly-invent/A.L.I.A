@@ -71,7 +71,12 @@ COMMANDS = [
     ("/chat", "agent Chat : conversation sans outils"),
     ("/check", "verification du resultat (on|off)"),
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
+    ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
+    ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
+    ("/allow", "liste ou ajoute une commande toujours autorisee"),
+    ("/disallow", "retire une commande toujours autorisee"),
     ("/diff", "ce que freecode a modifie depuis le lancement"),
+    ("/undo", "annule les modifications de fichiers du dernier tour"),
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
     ("/bench", "rate limits par modele et modeles encore valides"),
@@ -192,7 +197,8 @@ class PromptInput(TextArea):
             self.text = text
 
     def __init__(self, area: PromptArea) -> None:
-        super().__init__(placeholder=random.choice(PLACEHOLDERS),
+        self.default_placeholder = random.choice(PLACEHOLDERS)
+        super().__init__(placeholder=self.default_placeholder,
                          compact=True, soft_wrap=True, tab_behavior="focus")
         self.area = area
         self.history_index: int | None = None
@@ -216,6 +222,9 @@ class PromptInput(TextArea):
             self.insert("\n")
         elif key == "tab":
             app.action_switch_agent()
+        elif key == "right" and not self.text and app.session.suggestion:
+            self.load_text(app.session.suggestion)
+            self.move_cursor(self.document.end)
         elif key == "up" and self.cursor_location[0] == 0:
             self.browse_history(-1)
         elif (key == "down"
@@ -282,8 +291,13 @@ class PromptArea(Vertical):
         if session.confirm_steps:
             line.append("  confirmation", style=WARNING)
         self.query_one(".agentline", Static).update(line)
-        self.query_one(".hint-right", Static).update(
-            keys_hint(("tab", "switch agent"), ("ctrl+p", "commands")))
+        hints = [("tab", "switch agent"), ("ctrl+p", "commands")]
+        if session.suggestion:
+            hints.insert(0, ("→", "suggestion"))
+        self.query_one(".hint-right", Static).update(keys_hint(*hints))
+        self.input.placeholder = (f"→ {session.suggestion}"
+                                  if session.suggestion
+                                  else self.input.default_placeholder)
         self.query_one(".hint-left", Static).update(app.busy_hint())
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
@@ -427,8 +441,9 @@ class ApproveDialog(ModalScreen[str | None]):
                     clip_lines(self.code, APPROVE_CODE_LINES), "python",
                     theme="monokai", background_color=ELEMENT,
                     word_wrap=True))
-            yield Input(placeholder="Entree pour executer, ou une consigne "
-                        "pour refuser", compact=True)
+            yield Input(placeholder="Entree pour executer, t pour toujours "
+                        "autoriser ces commandes, ou une consigne pour "
+                        "refuser", compact=True)
 
     def on_mount(self) -> None:
         self.query_one(Input).focus()
@@ -719,8 +734,32 @@ class FreecodeApp(App[None]):
             self.notify(f"confirmation : "
                         f"{'on' if session.confirm_steps else 'off'}")
             self.refresh_status()
+        elif name == "/commands":
+            if arg in ("on", "off"):
+                session.confirm_commands = arg == "on"
+            self.notify(f"accord pour les commandes : "
+                        f"{'on' if session.confirm_commands else 'off'}")
+        elif name == "/allow":
+            if arg:
+                added = session.allowlist.add(arg)
+                self.notify(f"{arg} : "
+                            f"{'autorisee' if added else 'deja autorisee'}")
+            else:
+                self.system(Text("\n".join(session.allowlist.prefixes)
+                                 or "(liste vide)", style=MUTED))
+        elif name == "/disallow":
+            removed = session.allowlist.remove(arg)
+            self.notify(f"{arg} : "
+                        f"{'retiree' if removed else 'pas dans la liste'}")
+        elif name == "/diagnostics":
+            if arg in ("on", "off"):
+                session.diagnostics = arg == "on"
+            self.notify(f"diagnostics : "
+                        f"{'on' if session.diagnostics else 'off'}")
         elif name == "/diff":
             self.show_diff(arg or None)
+        elif name == "/undo":
+            self.undo()
         elif name == "/models":
             if arg:
                 self.set_model(arg)
@@ -955,6 +994,11 @@ class FreecodeApp(App[None]):
             widgets[-1].styles.margin = (0, 3, 1, 3)
         if widgets:
             self.add(*widgets)
+
+    @work(thread=True, exclusive=True, group="diff")
+    def undo(self) -> None:
+        report = self.session.undo()
+        self.call_from_thread(self.system, Text(report, style=MUTED))
 
     @work(thread=True, exclusive=True, group="diff")
     def show_diff(self, path: str | None) -> None:
