@@ -244,6 +244,9 @@ class Sandbox(
             socket_module.socket = self._blocked_call
         if self.config.working_directory is not None:
             os.chdir(self.config.working_directory)
+            # `import stats` must find the project's own modules.
+            if self.config.working_directory not in sys.path:
+                sys.path.insert(0, self.config.working_directory)
         # stdin and the stdout/stderr file descriptors are redirected so
         # the commands the code starts never touch the user's terminal.
         devnull = os.open(os.devnull, os.O_RDONLY)
@@ -263,8 +266,17 @@ class Sandbox(
                 resource.RLIMIT_NOFILE,
                 (self.config.max_open_files, self.config.max_open_files),
             )
+        restore_note = ""
         if namespace_save is not None:
-            self._restore_namespace(namespace, namespace_save)
+            try:
+                self._restore_namespace(namespace, namespace_save)
+            except Exception:
+                # Never let one bad variable kill every step after it.
+                namespace.clear()
+                namespace.update(self._make_initial_namespace())
+                restore_note = ("\n[Note: the variables of the previous "
+                                "steps could not be restored: they are "
+                                "gone, define them again]")
 
         for name in tool_names:
             namespace[name] = self._make_tool_proxy(
@@ -327,6 +339,12 @@ class Sandbox(
                 result.error = "Error: Memory limit exceeded."
             except Exception as e:
                 msg = str(e)
+                if (isinstance(e, ModuleNotFoundError)
+                        and e.name in namespace):
+                    # `from list_files import ...`: weak models import tools.
+                    msg = (f"{e.name} is a function already defined in the "
+                           f"sandbox, not a module: call it directly, e.g. "
+                           f"print({e.name}(...)), with no import.")
                 result.error = (
                     msg if msg.startswith("Error:") else f"Error: {msg}"
                 )
@@ -337,7 +355,7 @@ class Sandbox(
                 self._get_stdout_stderr(temp_stdout, temp_stderr)
             )
         saved, note = self._persist_namespace(namespace, tool_names)
-        result.stderr += note
+        result.stderr += restore_note + note
         queue.put((result, saved))
 
     def execute(self, code: str) -> ExecutionResult:

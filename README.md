@@ -1,8 +1,8 @@
 *This project has been created as part of the 42 curriculum by mobenais, bclairot.*
 
-# freecode
+# project jarvis
 
-freecode is a coding assistant for the terminal. Start it in any directory and
+jarvis is a coding assistant for the terminal. Start it in any directory and
 talk to it: it reads, searches and edits the files of that directory, can look
 things up on the web, and runs every step as Python code in a sandbox.
 
@@ -18,7 +18,7 @@ things up on the web, and runs every step as Python code in a sandbox.
 ## Install
 
 ```bash
-make install        # uv sync, asks for the API keys, adds the `freecode` alias
+make install        # uv sync, asks for the API keys, adds the `jarvis` alias
 source ~/.zshrc
 ```
 
@@ -26,7 +26,7 @@ The pieces can be run on their own:
 
 ```bash
 make keys           # (re)enter the API keys, stored in .env (chmod 600)
-make alias          # add or update the `freecode` alias in ~/.zshrc
+make alias          # add or update the `jarvis` alias in ~/.zshrc
 ```
 
 `make keys` asks for every `*_API_KEY` of `.env.example` (Groq, Gemini,
@@ -37,12 +37,12 @@ Mistral). Several keys of one provider go on one line, separated by commas: on a
 
 ```bash
 cd ~/some/project
-freecode                                # agent mode on the current directory
-freecode --model-name <model>           # see /models
-freecode --allow-shell                  # run system commands without asking first
-freecode --no-network                   # no internet, no web tools
-freecode --no-tools                     # plain chat, no file access
-freecode --root path/to/project         # another directory than the current one
+jarvis                                # agent mode on the current directory
+jarvis --model-name <model>           # see /models
+jarvis --allow-shell                  # run system commands without asking first
+jarvis --no-network                   # no internet, no web tools
+jarvis --no-tools                     # plain chat, no file access
+jarvis --root path/to/project         # another directory than the current one
 ```
 
 From the repository, `make chat` does the same on the repository itself.
@@ -54,10 +54,10 @@ In the chat:
 | `/agent`       | agent mode: the model reads and edits files (default) |
 | `/chat`        | plain conversation, no tools (fewer tokens)         |
 | `/check [on\|off]` | verify the result against the request before finishing (default on) |
-| `/diff [path]` | colored diff of what freecode changed, no tokens used |
+| `/diff [path]` | colored diff of what jarvis changed, no tokens used |
 | `/undo` | put back the files the last turn wrote, edited or deleted; repeat it to go further back. A file changed since that turn is left alone |
 | `/commands [on\|off]` | ask before each step that runs a system command (default on, off with `--allow-shell`) |
-| `/allow [command]` | list the commands that never ask (in `~/.config/freecode/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
+| `/allow [command]` | list the commands that never ask (in `~/.config/jarvis/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
 | `/disallow command` | remove a command from that list |
 | `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
 | `/model [name]`| show or change the model                            |
@@ -116,10 +116,10 @@ the server's process, never in the sandbox.
 | `delete_file(filepath, recursive)` | delete a file or a directory (`recursive=True` for a non-empty one) |
 | `search_code(pattern, file_pattern)` | regex search across the project |
 | `get_diff()` | `git diff` of the uncommitted changes |
-| `session_diff(filepath)` | diff of what freecode itself changed since it started (new and deleted files included, works outside git) |
+| `session_diff(filepath)` | diff of what jarvis itself changed since it started (new and deleted files included, works outside git) |
 | `web_search(query)` | DuckDuckGo results: title, URL, snippet |
 | `fetch_url(url)` | visible text of a web page |
-| `install_package(packages)` | pip install into freecode's Python, after the user's approval (network only) |
+| `install_package(packages)` | pip install into jarvis's Python, after the user's approval (network only) |
 | `run_code(language, code, stdin, args, flags, files, timeout)` | compile and run a C, C++, Rust, Go, Java, JavaScript, Python or Bash program in a temporary directory, with CPU, file-size and (native code) memory limits; the build log, output, exit code or crash signal come back (not with `--restricted`, unless `--allow-shell`) |
 | `run_command(command)` | any shell command in the project; the user approves each step that runs a command (`run_command`, `subprocess`, `os.system`), unless `--allow-shell` or `/commands off` |
 | `diagnostics(filepath)` | errors and warnings of the file's checker: ruff/flake8, gcc/g++ `-fsyntax-only`, `cargo check`/rustc, `go vet`, javac, `node --check`, shellcheck/`bash -n`, JSON/TOML parsing. Run automatically after every step that edits files, its report appended to the Observation (`/diagnostics off` to stop) |
@@ -155,9 +155,9 @@ required):
 - **Filesystem** — `_restricted_open` wraps `open()`: normalizes `str`/`bytes`
   paths and resolves them with `os.path.realpath` *before* comparing them against
   `allowed_directories`, so a traversal like `<project>/../etc/passwd` can't escape
-  the allowlist. In freecode the only allowed directory is the project, which is
+  the allowlist. In jarvis the only allowed directory is the project, which is
   also the worker's working directory.
-- **Network** — allowed in freecode (`SandboxConfig.allow_network`). With
+- **Network** — allowed in jarvis (`SandboxConfig.allow_network`). With
   `--no-network`, `socket.socket` is replaced with a call that always raises, inside
   the worker process only, and the audit hook refuses the socket events.
 - **Builtins** — the child's namespace only exposes an explicit allowlist of

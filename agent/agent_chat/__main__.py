@@ -1,4 +1,4 @@
-"""freecode: interactive coding chat on a project directory.
+"""jarvis: interactive coding chat on a project directory.
 
 The model reaches the project through the workspace MCP server, from the
 sandbox; API keys are read from the environment, never from the command
@@ -52,7 +52,7 @@ HELP = """\
 /allow [commande] liste ou ajoute une commande toujours autorisee
 /disallow commande retire une commande de la liste
 /diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
-/diff [chemin] ce que freecode a modifie depuis le lancement
+/diff [chemin] ce que jarvis a modifie depuis le lancement
 /undo          annule les modifications de fichiers du dernier tour
 /model [nom]   affiche ou change le modele
 /models        liste les modeles autorises
@@ -65,7 +65,7 @@ Une ligne finissant par \\ continue sur la ligne suivante."""
 
 
 def parse_chat_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="freecode")
+    parser = argparse.ArgumentParser(prog="jarvis")
     parser.add_argument("--root", type=Path, default=Path.cwd(),
                         help="project directory (default: current one)")
     parser.add_argument("--model-name", default=None)
@@ -115,9 +115,20 @@ def workspace_command(root: Path, allow_shell: bool,
     return command + ("" if allow_network else " --no-network")
 
 
+def use_project_python(root: Path) -> None:
+    """Put a Python with pytest first in PATH for the commands the agent
+    runs: the project's .venv when it has one, then jarvis's own Python.
+    Without it, `python` is missing and `pytest` is not installed."""
+    bins = [root / name / "bin" for name in (".venv", "venv")
+            if (root / name / "bin" / "python").exists()]
+    bins.append(Path(sys.executable).parent)
+    os.environ["PATH"] = os.pathsep.join(
+        [str(path) for path in bins] + [os.environ.get("PATH", "")])
+
+
 def sandbox_config(root: Path, allow_network: bool,
                    restricted: bool = False) -> SandboxConfig:
-    """Sandbox rooted at the directory freecode was started from."""
+    """Sandbox rooted at the directory jarvis was started from."""
     config = SandboxConfig(
         max_execution_time_seconds=CHAT_SANDBOX_TIMEOUT_SECONDS,
         allowed_directories=[str(root)],
@@ -237,7 +248,7 @@ def run_command(session: ChatSession, line: str) -> bool:
 
 def repl(session: ChatSession) -> None:
     mode = "agent" if session.use_tools else "chat"
-    print(f"freecode sur {session.root} | {session.conf.model_name} | "
+    print(f"jarvis sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
     while True:
         try:
@@ -259,6 +270,7 @@ def repl(session: ChatSession) -> None:
 def main() -> None:
     args = parse_chat_args()
     check_api_key()
+    use_project_python(args.root)
     sandbox = Sandbox(
         command_stdio=workspace_command(args.root, args.allow_shell,
                                         not args.no_network,

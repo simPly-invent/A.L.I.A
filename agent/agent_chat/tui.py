@@ -1,4 +1,4 @@
-"""Full-screen interface of freecode, modelled on the opencode TUI.
+"""Full-screen interface of jarvis, modelled on the opencode TUI.
 
 A home screen (logo + prompt) turns into a session view on the first
 message: header with the session title and tokens, the conversation, the
@@ -6,7 +6,9 @@ prompt box with the agent / model / provider line, and a footer with the
 project path. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
 opens the command palette, `/` completes commands, Esc twice interrupts.
 The agent turn runs in a worker thread; `display_func` events reach the UI
-through `set_listener`.
+through `set_listener`. `/watch` (or Ctrl+W) opens the Mentor panel on the
+right: another worker thread watches the project and comments on the
+changes, the developer's and the agent's, while the conversation goes on.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, work
@@ -31,11 +34,21 @@ from textual.widget import Widget
 from textual.widgets import Input, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from llm import PROVIDERS
+from llm import PROVIDERS, make_llm, spec_for_model
+from llm.registry import has_key
 from schemas.models_config import AUTHORIZED_LLM
+from schemas.tools.limits import (
+    WATCH_COOLDOWN_SECONDS,
+    WATCH_MAX_MODELS,
+    WATCH_NOTES,
+    WATCH_POLL_SECONDS,
+    WATCH_QUIET_SECONDS,
+    WATCH_RETRY_SECONDS,
+)
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, set_listener
+from src.watcher import RepoWatcher, review
 
 VERSION = "0.1.0"
 
@@ -56,12 +69,12 @@ INFO = "#56b6c2"
 
 AGENTS = {True: ("Build", SECONDARY), False: ("Chat", ACCENT)}
 
-LOGO_FREE = ["█▀▀▀ █▀▀█ █▀▀█ █▀▀█ ",
-             "█▀▀░ █▄▄▀ █▀▀▀ █▀▀▀ ",
-             "▀    ▀ ▀▀ ▀▀▀▀ ▀▀▀▀ "]
-LOGO_CODE = ["█▀▀▀ █▀▀█ █▀▀▄ █▀▀█",
-             "█░░░ █░░█ █░░█ █▀▀▀",
-             "▀▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀▀"]
+LOGO_JAR = ["  ▀█ █▀▀█ █▀▀█ ",
+            "█░ █ █▀▀█ █▄▄▀ ",
+            "▀▀▀▀ ▀  ▀ ▀ ▀▀ "]
+LOGO_VIS = ["█  █ ▀█▀ █▀▀▀",
+            "█░░█  █  ▀▀▀█",
+            " ▀▀  ▀▀▀ ▀▀▀▀"]
 
 COMMANDS = [
     ("/new", "nouvelle session"),
@@ -75,7 +88,8 @@ COMMANDS = [
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
-    ("/diff", "ce que freecode a modifie depuis le lancement"),
+    ("/diff", "ce que jarvis a modifie depuis le lancement"),
+    ("/watch", "mentor : commente tes modifications en direct (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
@@ -95,9 +109,10 @@ TIPS = [
     ("Tab", " pour basculer entre les agents Build et Chat"),
     ("Ctrl+P", " ouvre la palette de commandes"),
     ("/models", " pour changer de modele"),
-    ("/diff", " montre ce que freecode a modifie"),
+    ("/diff", " montre ce que jarvis a modifie"),
     ("Shift+Enter", " ou Ctrl+J insere une nouvelle ligne"),
     ("Esc Esc", " interrompt le tour en cours"),
+    ("Ctrl+W", " ouvre le mentor qui commente tes modifications"),
 ]
 TOOL_ICONS = [
     (("read", "cat", "view", "get"), "→"),
@@ -107,6 +122,7 @@ TOOL_ICONS = [
     (("run", "shell", "command", "bash"), "$"),
     (("web", "fetch", "http", "url"), "%"),
 ]
+WATCH_SHOWN_FILES = 4
 ERROR_PREFIXES = ("[provider error", "[turn stopped", "[turn interrupted")
 SPINNER_WIDTH = 8
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
@@ -129,10 +145,10 @@ def blend(color: str, amount: float, base: str = BACKGROUND) -> str:
 
 
 def logo() -> Text:
-    """The freecode logo: `free` muted, `code` bright, shading dimmed."""
+    """The jarvis logo: `jar` muted, `vis` bright, shading dimmed."""
     text = Text(justify="center")
-    for free, code in zip(LOGO_FREE, LOGO_CODE):
-        for part, color in ((free, MUTED), (code, TEXT)):
+    for jar, vis in zip(LOGO_JAR, LOGO_VIS):
+        for part, color in ((jar, MUTED), (vis, TEXT)):
             for char in part:
                 text.append(char, style=SUBTLE if char == "░" else
                             f"bold {color}")
@@ -205,7 +221,7 @@ class PromptInput(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         area = self.area
-        app: FreecodeApp = self.app  # type: ignore[assignment]
+        app: JarvisApp = self.app  # type: ignore[assignment]
         key = event.key
         handled = True
         if area.completing and key in ("up", "down"):
@@ -282,7 +298,7 @@ class PromptArea(Vertical):
         self.refresh_status()
 
     def refresh_status(self) -> None:
-        app: FreecodeApp = self.app  # type: ignore[assignment]
+        app: JarvisApp = self.app  # type: ignore[assignment]
         session = app.session
         name, color = AGENTS[session.use_tools]
         self.query_one(".box").styles.border_left = ("outer", color)
@@ -453,11 +469,60 @@ class ApproveDialog(ModalScreen[str | None]):
         self.dismiss(reply or None)
 
 
-class FreecodeApp(App[None]):
-    """The freecode TUI."""
+class WatchPanel(Vertical):
+    """Mentor panel: a title line, then the remarks, newest last."""
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="watch-title")
+        yield VerticalScroll(id="watch-notes")
+
+    def on_mount(self) -> None:
+        self.set_status("demarrage")
+
+    def set_status(self, status: str, color: str = MUTED) -> None:
+        title = Text()
+        title.append("◆ ", style=SUCCESS)
+        title.append("Mentor", style=f"bold {TEXT}")
+        title.append(f"  {status}", style=color)
+        self.query_one("#watch-title", Static).update(title)
+
+    def add_note(self, files: list[str], text: str, error: bool = False,
+                 author: str = "") -> None:
+        notes = self.query_one("#watch-notes", VerticalScroll)
+        meta = Text()
+        meta.append(time.strftime("%H:%M "), style=MUTED)
+        if author:
+            meta.append(f"{author} ", style=SECONDARY if author.startswith(
+                "agent") else ACCENT)
+        shown = ", ".join(files[:WATCH_SHOWN_FILES]) or "projet"
+        if len(files) > WATCH_SHOWN_FILES:
+            shown += f" +{len(files) - WATCH_SHOWN_FILES}"
+        meta.append(shown, style=INFO)
+        widgets: list[Widget] = [Static(meta, classes="note-meta")]
+        if error:
+            widgets.append(Static(Text(text, style=ERROR), classes="note"))
+        else:
+            widgets.append(Markdown(text, classes="note"))
+        notes.mount(*widgets)
+        notes.scroll_end(animate=False)
+
+
+class JarvisApp(App[None]):
+    """The jarvis TUI."""
 
     CSS = f"""
     Screen {{ background: {BACKGROUND}; color: {TEXT}; layers: base; }}
+    #main {{ height: 1fr; }}
+    #left {{ width: 1fr; height: 1fr; }}
+    #watch {{ width: 42%; min-width: 32; max-width: 72; height: 1fr;
+             display: none; background: {PANEL}; padding: 1 2;
+             margin: 1 2 0 0; border-left: outer {SUCCESS}; }}
+    #watch-title {{ height: 1; margin-bottom: 1; }}
+    #watch-notes {{ height: 1fr; scrollbar-size: 1 1;
+                   scrollbar-color: {BORDER}; scrollbar-background: {PANEL}; }}
+    #watch-notes .note-meta {{ height: 1; }}
+    #watch-notes .note {{ background: {PANEL}; margin: 0 0 1 0; padding: 0; }}
+    #watch-notes MarkdownFence {{ background: {ELEMENT}; }}
     #home {{ height: 1fr; align: center middle; }}
     #logo {{ width: auto; height: 3; margin-bottom: 2; }}
     #home PromptArea {{ width: 76; max-width: 100%; height: auto; }}
@@ -524,6 +589,7 @@ class FreecodeApp(App[None]):
         Binding("pageup", "scroll(-1)", show=False),
         Binding("pagedown", "scroll(1)", show=False),
         Binding("ctrl+n", "command('/new')", show=False),
+        Binding("ctrl+w", "toggle_watch", show=False, priority=True),
     ]
 
     def __init__(self, session: ChatSession) -> None:
@@ -539,6 +605,13 @@ class FreecodeApp(App[None]):
         self.word_offset = 0
         self.title_set = False
         self.main_thread = threading.get_ident()
+        # Mentor panel: set to stop its thread; watch_turn_done asks it for
+        # the summary of the agent's turn that just ended.
+        self.watch_stop: threading.Event | None = None
+        self.watch_turn_done = False
+        self.watch_notes: list[str] = []
+        # Model -> when the mentor may try it again after a failure.
+        self.watch_down: dict[str, float] = {}
         session.approve = self.approve_step
 
     def compose(self) -> ComposeResult:
@@ -548,19 +621,22 @@ class FreecodeApp(App[None]):
         tip.append("Tip ", style=f"bold {TEXT}")
         tip.append(key, style=TEXT)
         tip.append(rest, style=MUTED)
-        with Vertical(id="home"):
-            with Center():
-                yield Static(logo(), id="logo")
-            with Center():
-                yield PromptArea(id="home-prompt")
-            with Center():
-                yield Static(tip, id="tip")
-        with Vertical(id="session"):
-            with Horizontal(id="header"):
-                yield Static(id="title")
-                yield Static(id="stats")
-            yield VerticalScroll(id="messages")
-            yield PromptArea(id="session-prompt")
+        with Horizontal(id="main"):
+            with Vertical(id="left"):
+                with Vertical(id="home"):
+                    with Center():
+                        yield Static(logo(), id="logo")
+                    with Center():
+                        yield PromptArea(id="home-prompt")
+                    with Center():
+                        yield Static(tip, id="tip")
+                with Vertical(id="session"):
+                    with Horizontal(id="header"):
+                        yield Static(id="title")
+                        yield Static(id="stats")
+                    yield VerticalScroll(id="messages")
+                    yield PromptArea(id="session-prompt")
+            yield WatchPanel(id="watch")
         with Horizontal(id="footer"):
             yield Static(project_location(self.session.root), id="location")
             yield Static(id="status")
@@ -579,6 +655,8 @@ class FreecodeApp(App[None]):
 
     def on_unmount(self) -> None:
         set_listener(None)
+        if self.watch_stop is not None:
+            self.watch_stop.set()
 
     # -- layout -----------------------------------------------------------
 
@@ -701,7 +779,7 @@ class FreecodeApp(App[None]):
             self.action_command(text)
             return
         if self.busy:
-            self.notify("freecode travaille encore (esc pour interrompre)",
+            self.notify("jarvis travaille encore (esc pour interrompre)",
                         severity="warning")
             return
         self.start_turn(text)
@@ -758,6 +836,10 @@ class FreecodeApp(App[None]):
                         f"{'on' if session.diagnostics else 'off'}")
         elif name == "/diff":
             self.show_diff(arg or None)
+        elif name == "/watch":
+            on = self.watch_stop is None if arg not in ("on", "off") \
+                else arg == "on"
+            self.set_watch(on)
         elif name == "/undo":
             self.undo()
         elif name == "/models":
@@ -904,6 +986,7 @@ class FreecodeApp(App[None]):
 
     def finish_turn(self, answer: str) -> None:
         self.busy = False
+        self.watch_turn_done = True
         elapsed = time.monotonic() - self.turn_started
         if answer.startswith(ERROR_PREFIXES):
             self.error(hide_models(answer.strip("[]")))
@@ -1012,6 +1095,172 @@ class FreecodeApp(App[None]):
             diff, "diff", theme="monokai", background_color=PANEL,
             word_wrap=True))
 
+    # -- mentor panel -----------------------------------------------------
+
+    @property
+    def watch_panel(self) -> WatchPanel:
+        return self.query_one("#watch", WatchPanel)
+
+    def action_toggle_watch(self) -> None:
+        self.set_watch(self.watch_stop is None)
+
+    def set_watch(self, on: bool) -> None:
+        """Open the Mentor panel and start watching, or stop both."""
+        if on == (self.watch_stop is not None):
+            return
+        if on:
+            self.watch_stop = threading.Event()
+            self.watch_turn_done = False
+            self.watch_panel.display = True
+            self.watch_loop(self.watch_stop)
+        else:
+            assert self.watch_stop is not None
+            self.watch_stop.set()
+            self.watch_stop = None
+            self.watch_panel.display = False
+        self.notify(f"mentor : {'on' if on else 'off'}")
+
+    def add_watch_tokens(self, tokens_in: int, tokens_out: int) -> None:
+        self.session.session_in += tokens_in
+        self.session.session_out += tokens_out
+        self.refresh_status()
+
+    @work(thread=True, group="watch", exit_on_error=False)
+    def watch_loop(self, stop: threading.Event) -> None:
+        """Run the mentor; an unexpected error stops it, never jarvis."""
+        try:
+            self.mentor(stop)
+        except Exception as error:  # noqa: BLE001  (shown in the panel)
+            self.call_from_thread(
+                self.watch_panel.set_status,
+                hide_models(f"arrete : {type(error).__name__}: {error}"),
+                ERROR)
+
+    def mentor(self, stop: threading.Event) -> None:
+        """Poll the project; review a change once it has settled.
+
+        A change is reviewed when nothing moved for WATCH_QUIET_SECONDS,
+        at most once every WATCH_COOLDOWN_SECONDS. A change seen while the
+        agent runs a turn is the agent's: the mentor explains it, then sums
+        up the whole turn as soon as it ends.
+        """
+        panel = self.watch_panel
+        status = self.call_from_thread
+        status(panel.set_status, "indexe le projet")
+        watcher = RepoWatcher(self.session.root)
+        status(panel.set_status, "observe les modifications")
+        seen: dict[Path, tuple[int, int] | None] = {}
+        settled_at = time.monotonic()
+        next_review = retry_at = 0.0
+        backlog = ""
+        by_agent = False
+        turn_files: set[str] = set()
+        while not stop.wait(WATCH_POLL_SECONDS):
+            changed = watcher.changed()
+            current = {path: watcher.stamp(path) for path in changed}
+            now = time.monotonic()
+            if current != seen:
+                seen = current
+                settled_at = now
+            files = sorted(str(path.relative_to(watcher.root))
+                           for path in changed)
+            if changed and self.busy:
+                by_agent = True
+            if by_agent:
+                turn_files.update(files)
+            final = self.watch_turn_done and not self.busy
+            if final and not turn_files:
+                self.watch_turn_done = False
+                final = False
+            if now < retry_at:
+                continue
+            if not final and (not changed
+                              or now - settled_at < WATCH_QUIET_SECONDS
+                              or now < next_review):
+                continue
+            diff = "\n".join(part for part in (backlog, watcher.diff(changed))
+                             if part)
+            seen = {}
+            if not diff.strip() and not final:
+                continue
+            if final:
+                files = sorted(turn_files)
+            status(panel.set_status,
+                   "bilan du tour de l'agent…" if final
+                   else "relit les modifications de l'agent…" if by_agent
+                   else "relit tes modifications…", INFO)
+            reply = self.watch_review(watcher.root, diff, files, by_agent,
+                                      final)
+            if isinstance(reply, str):
+                backlog = diff
+                retry_at = time.monotonic() + WATCH_RETRY_SECONDS
+                status(panel.set_status,
+                       f"en pause ({int(WATCH_RETRY_SECONDS)}s)", WARNING)
+                status(panel.add_note, files, reply, True)
+                continue
+            text, tokens_in, tokens_out = reply
+            if stop.is_set():
+                break
+            author = ("agent · fin du tour" if final
+                      else "agent" if by_agent else "toi")
+            backlog = ""
+            next_review = time.monotonic() + WATCH_COOLDOWN_SECONDS
+            if final:
+                self.watch_turn_done = False
+                turn_files = set()
+            by_agent = self.busy
+            self.watch_notes = (self.watch_notes + [text])[-WATCH_NOTES:]
+            status(self.add_watch_tokens, tokens_in, tokens_out)
+            status(panel.add_note, files, text or "(rien a signaler)", False,
+                   author)
+            status(panel.set_status, "observe les modifications")
+
+    def watch_models(self) -> list[str]:
+        """Models the mentor tries, in order: the agent's current one,
+        then every other model with a key, minus those that failed lately
+        for the mentor or for the agent."""
+        session = self.session
+        now = time.monotonic()
+        agent_down = getattr(session, "down", {})
+        current = session.conf.model_name
+        models = [current] + [model for model in AUTHORIZED_LLM
+                              if model != current and model not in agent_down
+                              and has_key(spec_for_model(model))]
+        return [model for model in models
+                if self.watch_down.get(model, 0.0) <= now][:WATCH_MAX_MODELS]
+
+    def watch_review(self, root: Path, diff: str, files: list[str],
+                     by_agent: bool,
+                     final: bool) -> tuple[str, int, int] | str:
+        """The mentor's remarks, falling back through the models like the
+        agent does; the reason as a string when none of them answered.
+
+        Any error is caught: a provider answering something unexpected
+        must not end the mentor's thread.
+        """
+        session = self.session
+        reason = "aucun modele disponible pour le moment"
+        for model in self.watch_models():
+            url = (session.conf.api_url if model == session.conf.model_name
+                   else None)
+            try:
+                return review(make_llm(model, url), root, diff,
+                              self.watch_notes, files, by_agent=by_agent,
+                              final=final)
+            except Exception as error:  # noqa: BLE001  (shown, then retried)
+                self.watch_down[model] = (time.monotonic()
+                                          + WATCH_RETRY_SECONDS)
+                code = (error.response.status_code
+                        if isinstance(error, httpx.HTTPStatusError) else None)
+                reason = ("quota des modeles atteint" if code == 429
+                          else hide_models(f"{type(error).__name__}: {error}"))
+        return reason
+
 
 def run_tui(session: ChatSession) -> None:
-    FreecodeApp(session).run()
+    try:
+        JarvisApp(session).run()
+    finally:
+        # A Ctrl+C during shutdown skips on_unmount: errors raised after
+        # must go to the terminal, not to a TUI with no widget left.
+        set_listener(None)

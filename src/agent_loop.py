@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
+from collections.abc import Callable
+from typing import TypeVar
 
 import httpx
 
@@ -28,6 +31,9 @@ from schemas.tools.limits import (
     LAST_CALL_STEPS,
     LAST_CALL_TOKEN_RATIO,
     BUDGET_MARGIN,
+    DOWN_DAILY_SECONDS,
+    DOWN_OTHER_SECONDS,
+    DOWN_SECONDS,
     MAX_RETRY_AFTER_SECONDS,
     MAX_WAITS,
     MAX_LIMITS_CHARS,
@@ -37,14 +43,17 @@ from schemas.tools.limits import (
     MAX_OLD_CODE_CHARS,
     MAX_EMPTY_RESPONSES,
     MAX_TOKENS_PER_REQUEST,
+    MAX_WAIT_WITH_FALLBACK_SECONDS,
     PAUSE_BEFORE_ABORT_SECONDS,
     FALLBACK_STATUSES,
+    INTERRUPT_POLL_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
 )
 from schemas.models_config import AUTHORIZED_LLM, MODEL_RATE_LIMITS
 from schemas.tools.tools_agent import (
     DEBUG_FALLBACK,
     NO_FALLBACK,
+    echo_last_expression,
 )
 
 from .display_func import (
@@ -52,6 +61,41 @@ from .display_func import (
     show_pause,
     show_switch,
 )
+
+T = TypeVar("T")
+
+
+def pause(seconds: float) -> None:
+    """time.sleep in short slices: an interruption raised in this thread
+    (Esc Esc in the TUI) is only delivered between two of them."""
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(left, INTERRUPT_POLL_SECONDS))
+
+
+def interruptible(call: Callable[[], T]) -> T:
+    """Run `call` in a helper thread and wait for it in short slices.
+
+    A thread blocked in a request cannot be interrupted until the request
+    returns, up to its whole timeout; waiting from here, the interruption
+    lands at once and the abandoned request ends on its own.
+    """
+    outcome: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            outcome["result"] = call()
+        except BaseException as error:  # noqa: BLE001  (re-raised below)
+            outcome["error"] = error
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(INTERRUPT_POLL_SECONDS)
+    if "error" in outcome:
+        raise outcome["error"]  # type: ignore[misc]
+    return outcome["result"]  # type: ignore[return-value]
+
 
 NO_CODE_MESSAGE = (
     "No valid code block was found in the model's response. "
@@ -180,6 +224,7 @@ def format_observation(result: ExecutionResult) -> str:
 
 RETRY_IN = re.compile(r"try again in (?:(\d+)m(?!s))?(?:([\d.]+)s|([\d.]+)ms)")
 RETRY_DELAY = re.compile(r'"retryDelay":\s*"([\d.]+)s"')
+DAILY_LIMIT = re.compile(r"per ?day|daily|\b(?:RPD|TPD)\b", re.I)
 LIMIT_KIND = re.compile(r"on ([\w ]+\((\w+)\)): Limit (\d+), Used (\d+), "
                         r"Requested (\d+)")
 
@@ -249,6 +294,8 @@ class AgentLoop:
         # their last status, until one of them answers again.
         self.rate_limits: dict[str, int] = {}
         self.down: dict[str, str] = {}
+        # When each model in `down` may be tried again (time.monotonic()).
+        self.down_until: dict[str, float] = {}
 
     def switch_model(self, model: str) -> None:
         """Replace the LLM, its model name and its URL together.
@@ -264,6 +311,30 @@ class AgentLoop:
         self.conf.model_name = model
         self.conf.api_url = self.conf.llm.api_url
 
+    def available_models(self) -> list[str]:
+        """The authorized models, minus those without a key and those
+        that failed and are not due to be tried again yet."""
+        now = time.monotonic()
+        for model, until in list(self.down_until.items()):
+            if until <= now:
+                del self.down_until[model]
+                self.down.pop(model, None)
+        return [model for model in AUTHORIZED_LLM
+                if model not in self.down_until
+                and has_key(spec_for_model(model))]
+
+    def mark_down(self, model: str, status: int | str,
+                  response: httpx.Response | None) -> None:
+        """Take `model` out of the list until its limit resets."""
+        self.down[model] = str(status)
+        seconds = DOWN_OTHER_SECONDS
+        if status == 429 and response is not None:
+            delay = retry_after(response) or 0.0
+            daily = DAILY_LIMIT.search(response.text) is not None
+            seconds = max(delay, DOWN_DAILY_SECONDS if daily
+                          else DOWN_SECONDS)
+        self.down_until[model] = time.monotonic() + seconds
+
     def time_left(self) -> float:
         """Seconds left before the deadline, output margin included."""
         return self.deadline_at - time.monotonic()
@@ -278,27 +349,36 @@ class AgentLoop:
             return
 
         delay = retry_after(response) if response is not None else None
+        # Waiting only pays off when no other model can answer now.
+        # With the pause set to 0, the last model is not waited for either.
+        max_wait = (MAX_WAIT_WITH_FALLBACK_SECONDS
+                    if self.fallback_models or not PAUSE_BEFORE_ABORT_SECONDS
+                    else MAX_RETRY_AFTER_SECONDS)
         if (status == 429 and delay is not None
-                and delay <= MAX_RETRY_AFTER_SECONDS
+                and delay <= max_wait
                 and self.waits < MAX_WAITS and self.time_left() > delay):
             self.waits += 1
-            time.sleep(delay)
+            pause(delay)
             return
 
         if NO_FALLBACK and self.waits < MAX_WAITS:
             self.waits += 1
-            time.sleep(min(WAIT_SECONDS, max(self.time_left(), 0)))
+            pause(min(WAIT_SECONDS, max(self.time_left(), 0)))
             self.rotator.reset_key(key_env)
             return
 
         self.exhausted.append(f"{model} ({status})")
-        self.down[model] = str(status)
+        self.mark_down(model, status, response)
+        self.fallback_models = [m for m in self.fallback_models
+                                if m in self.available_models()]
         if (not self.fallback_models and not NO_FALLBACK and not self.paused
+                and PAUSE_BEFORE_ABORT_SECONDS > 0
                 and self.time_left() > PAUSE_BEFORE_ABORT_SECONDS):
             self.paused = True
             show_pause(PAUSE_BEFORE_ABORT_SECONDS)
-            time.sleep(PAUSE_BEFORE_ABORT_SECONDS)
-            self.fallback_models = list(AUTHORIZED_LLM)
+            pause(PAUSE_BEFORE_ABORT_SECONDS)
+            self.fallback_models = (self.available_models()
+                                    or list(AUTHORIZED_LLM))
         if not self.fallback_models:
             raise NoModelAvailableError(self.exhausted)
         self.switch_model(self.fallback_models.pop(0))
@@ -386,7 +466,7 @@ class AgentLoop:
             return
         key_env = self.conf.llm.api_key_env
         if wait <= MAX_RETRY_AFTER_SECONDS and self.time_left() > wait:
-            time.sleep(wait)
+            pause(wait)
             self.quotas.pop(self.key_id(), None)
         else:
             self.rotator.next_key(key_env)
@@ -427,6 +507,7 @@ class AgentLoop:
                 self.paused = False
                 self.rotator.settle(self.conf.llm.api_key_env)
                 self.down.pop(self.conf.model_name, None)
+                self.down_until.pop(self.conf.model_name, None)
                 self.context += result.text
                 return result, step_in, step_out, retries, elapsed_ms
             except httpx.HTTPStatusError as error:
@@ -466,10 +547,11 @@ class AgentLoop:
         if hasattr(self.conf.llm, "timeout"):
             self.conf.llm.timeout = min(REQUEST_TIMEOUT_SECONDS,
                                         self.time_left())
-        return self.conf.llm(
-            prompt, view, stop=STOP_SEQUENCES,
-            max_tokens=self.output_cap(used_out),
-        )
+        llm = self.conf.llm
+        max_tokens = self.output_cap(used_out)
+        return interruptible(lambda: llm(
+            prompt, view, stop=STOP_SEQUENCES, max_tokens=max_tokens,
+        ))
 
     def execute(self, text: str) -> tuple[str, str, str | None]:
         """Run the code found in `text`; return input, output, final answer.
@@ -477,7 +559,8 @@ class AgentLoop:
         extracted = extract_code(text)
         if extracted is None:
             return "", NO_CODE_MESSAGE, None
-        result = self.conf.sandbox.execute(extracted.code)
+        result = self.conf.sandbox.execute(
+            echo_last_expression(extracted.code))
         final_answer = result.final_answer
         if final_answer is not None:
             output = result.stdout or ""

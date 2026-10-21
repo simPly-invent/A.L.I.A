@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zipfile
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
@@ -50,10 +51,16 @@ MAX_LISTED_FILES = 300
 MAX_SEARCH_MATCHES = 100
 MAX_FILE_BYTES = 2_000_000
 UNREADABLE = "(binary or too large file)"
+# Archives read_file opens: a package handed with the subject.
+ARCHIVE_SUFFIXES = frozenset({".whl", ".zip"})
+ARCHIVE_TEXT_SUFFIXES = frozenset({
+    ".py", ".pyi", ".md", ".txt", ".rst", ".toml", ".cfg", ".json",
+    ".c", ".h", ".js", ".ts"})
+ARCHIVE_TEXT_NAMES = frozenset({"METADATA", "README", "LICENSE"})
 MAX_SEARCH_RESULTS = 8
 WEB_TIMEOUT_SECONDS = 15.0
 SEARCH_URL = "https://html.duckduckgo.com/html/"
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) freecode"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) jarvis"
 RESULT_RE = re.compile(
     r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
     r'(?:.*?class="result__snippet"[^>]*>(.*?)</a>)?',
@@ -169,6 +176,9 @@ STACK_FRAME_RE = re.compile(r"\s+at .*(?:\binternal/|\bnode:)")
 DIAGNOSTIC_TIMEOUT = 60
 DIAGNOSTIC_LINES = 25
 MAX_CHECKED_FILES = 50
+# An edit adding at least this many lines that the file already holds is
+# flagged: the sign of an edit run again and again.
+DUPLICATE_MIN_LINES = 3
 # One pip requirement: name, optional [extras], optional version specs.
 # No option (`--index-url`), path or URL can get through.
 REQUIREMENT_RE = re.compile(
@@ -299,6 +309,9 @@ class MCPServerWorkspace:
         self.timeout_timer = timeout
         self.max_std_length = max_std_length
         self.originals: dict[Path, str | None] = {}
+        # Files read_file showed this session: only those (and the files
+        # written this session) may be overwritten whole.
+        self.read_paths: set[Path] = set()
         # Files written since the last diagnostics() call, in write order.
         self.unchecked: dict[Path, None] = {}
         # Content before the current turn changed them, then one group per
@@ -345,6 +358,16 @@ class MCPServerWorkspace:
             dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
             files.extend(Path(current) / name for name in sorted(names))
         return files
+
+    @staticmethod
+    def _matches(relative: str, pattern: str) -> bool:
+        """True when a file matches a glob: `*.py` on its name, a pattern
+        with a `/` (`src/*.py`, `**/*.py`) on its relative path."""
+        while pattern.startswith("**/"):
+            pattern = pattern[3:]
+        if "/" not in pattern:
+            return fnmatch.fnmatch(relative.rsplit("/", 1)[-1], pattern)
+        return fnmatch.fnmatch(relative, pattern)
 
     @staticmethod
     def _python_syntax_error(filepath: str, content: str) -> str | None:
@@ -483,6 +506,51 @@ class MCPServerWorkspace:
             )
         return proc.stdout.decode("utf-8", errors="replace")
 
+    def _read_archive(self, path: Path) -> str:
+        """File list of a .whl or .zip, then the text of its sources and
+        docs: the interface of a package handed with a subject."""
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Error: File {self._relative(path)} not found."
+            )
+        with zipfile.ZipFile(path) as archive:
+            members = [m for m in archive.infolist() if not m.is_dir()]
+            parts = [f"Archive {self._relative(path)}, "
+                     f"{len(members)} files:"]
+            parts += [f"  {m.filename} ({m.file_size} bytes)"
+                      for m in members]
+            for member in members:
+                name = member.filename.rsplit("/", 1)[-1]
+                if (Path(name).suffix.lower() not in ARCHIVE_TEXT_SUFFIXES
+                        and name not in ARCHIVE_TEXT_NAMES
+                        or member.file_size > MAX_FILE_BYTES):
+                    continue
+                data = archive.read(member)
+                if b"\0" in data[:8192]:
+                    continue
+                parts.append(f"\n===== {member.filename} =====")
+                parts.append(data.decode("utf-8", errors="replace"))
+        return "\n".join(parts)
+
+    def _duplicate_warning(self, path: Path, text: str, old_str: str,
+                           new_str: str) -> str:
+        """Warning when an edit adds lines `text` already holds, whatever
+        their indentation."""
+        if old_str not in new_str:
+            return ""
+        added = [line.strip()
+                 for line in new_str.replace(old_str, "", 1).splitlines()
+                 if line.strip()]
+        if len(added) < DUPLICATE_MIN_LINES:
+            return ""
+        present = "\n".join(line.strip() for line in text.splitlines()
+                            if line.strip())
+        if "\n".join(added) not in present:
+            return ""
+        return (f"\nWarning: the {len(added)} lines this edit adds were "
+                f"already in {self._relative(path)}: if you are running the "
+                "same edit again, stop and read the file instead.")
+
     def _write_text(self, path: Path, content: str) -> str:
         """Write `content`, then flag a Python syntax error if any."""
         self._remember(path)
@@ -544,8 +612,8 @@ class MCPServerWorkspace:
             if not base.is_dir():
                 return f"Error: Directory {directory} not found."
             matches = [
-                self._relative(path) for path in self._walk(base)
-                if fnmatch.fnmatch(path.name, pattern)
+                relative for relative in map(self._relative, self._walk(base))
+                if self._matches(relative, pattern)
             ]
             if not matches:
                 return "(no file found)"
@@ -561,8 +629,9 @@ class MCPServerWorkspace:
         ) -> str:
             """Read a file's content with line numbers, ``cat -n``-style.
 
-            PDF files are converted to text first. A long file comes back
-            truncated: read the rest with start_line / end_line.
+            PDF files are converted to text first; a .whl or .zip archive
+            gives its file list and the text of its sources and docs. A
+            long file comes back truncated: read the rest with start_line.
 
             Args:
                 filepath: Path to the file, relative to the project root.
@@ -575,19 +644,35 @@ class MCPServerWorkspace:
             """
             try:
                 path = self._resolve(filepath)
-                text = (self._read_pdf(path) if path.suffix.lower() == ".pdf"
-                        else self._read_text(path))
+                suffix = path.suffix.lower()
+                if suffix == ".pdf":
+                    text = self._read_pdf(path)
+                elif suffix in ARCHIVE_SUFFIXES:
+                    text = self._read_archive(path)
+                else:
+                    text = self._read_text(path)
                 lines = text.splitlines()
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, zipfile.BadZipFile) as e:
                 return str(e)
+            self.read_paths.add(path)
             start = max(start_line, 1)
             end = len(lines) if end_line is None else min(end_line,
                                                           len(lines))
-            numbered = "\n".join(
-                f"{number:6}\t{lines[number - 1]}"
-                for number in range(start, end + 1)
-            )
-            return self._truncate(numbered) or "(empty file)"
+            shown: list[str] = []
+            size = 0
+            for number in range(start, end + 1):
+                line = f"{number:6}\t{lines[number - 1]}"
+                if shown and size + len(line) > self.max_std_length:
+                    # Cut on a line, and say where to go on: a model given
+                    # half a subject otherwise works from that half.
+                    shown.append(
+                        f"... (truncated: lines {start}-{number - 1} of "
+                        f"{len(lines)} shown. Read the rest with read_file("
+                        f"{filepath!r}, start_line={number}))")
+                    break
+                shown.append(line)
+                size += len(line) + 1
+            return "\n".join(shown) or "(empty file)"
 
         @self.mcp.tool()
         def write_file(filepath: str, content: str) -> str:
@@ -607,6 +692,12 @@ class MCPServerWorkspace:
                 if path.is_dir():
                     return f"Error: {filepath} is a directory."
                 existed = path.exists()
+                if (existed and path not in self.read_paths
+                        and path not in self.originals):
+                    # A weak model overwrote the subject it never read.
+                    return (f"Error: {filepath} already exists and you "
+                            "have not read it: read_file it first, then "
+                            "edit_file it (or write_file it whole).")
                 warning = self._write_text(path, content)
             except OSError as e:
                 return str(e)
@@ -646,6 +737,7 @@ class MCPServerWorkspace:
                                            file.replace(old_str, new_str))
             except OSError as e:
                 return str(e)
+            warning += self._duplicate_warning(path, file, old_str, new_str)
             return f"Successfully edited {self._relative(path)}.{warning}"
 
         @self.mcp.tool()
@@ -705,7 +797,7 @@ class MCPServerWorkspace:
                 return f"Error: invalid regular expression: {e}"
             matches: list[str] = []
             for path in self._walk(self.root):
-                if not fnmatch.fnmatch(path.name, file_pattern):
+                if not self._matches(self._relative(path), file_pattern):
                     continue
                 try:
                     text = self._read_text(path)
@@ -729,7 +821,7 @@ class MCPServerWorkspace:
         @self.mcp.tool()
         def session_diff(filepath: str | None = None) -> str:
             """Unified diff of what write_file, edit_file and delete_file
-            changed since freecode started, created and deleted files
+            changed since jarvis started, created and deleted files
             included, the user's own changes left out. Works outside git.
 
             Args:
@@ -747,7 +839,7 @@ class MCPServerWorkspace:
 
         @self.mcp.tool()
         def checkpoint() -> str:
-            """Internal, called by freecode at the end of each turn: close
+            """Internal, called by jarvis at the end of each turn: close
             the group of changes the next undo() reverts. Do not call it.
             """
             self._checkpoint()
@@ -769,7 +861,7 @@ class MCPServerWorkspace:
             """Errors and warnings of the language's checker: ruff or
             flake8 (Python), gcc/g++ -fsyntax-only (C, C++), cargo check or
             rustc (Rust), go vet, javac, node --check, shellcheck or bash -n,
-            and JSON/TOML parsing. freecode runs it after every step that
+            and JSON/TOML parsing. jarvis runs it after every step that
             edits files and appends the result to the Observation.
 
             Args:
@@ -863,7 +955,7 @@ class MCPServerWorkspace:
                 return f"  {e}"
             return ""
         for command in CHECKERS.get(suffix, []):
-            with tempfile.TemporaryDirectory(prefix="freecode-check-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="jarvis-check-") as tmp:
                 checker = self._checker_argv(command, path, Path(tmp))
                 if checker is None:
                     continue
@@ -1006,7 +1098,7 @@ class MCPServerWorkspace:
     def _program(candidates: str) -> str | None:
         """First installed program of ``"gcc|clang|cc"``, else None.
 
-        freecode's own environment is searched too, for the Python linters
+        jarvis's own environment is searched too, for the Python linters
         installed next to its interpreter.
         """
         own_bin = str(Path(sys.executable).parent)
@@ -1022,7 +1114,7 @@ class MCPServerWorkspace:
                   timeout: int) -> str:
         """Write the sources to a temporary directory, build, then run."""
         suffixes, main_file, build, run = LANGUAGES[language]
-        with tempfile.TemporaryDirectory(prefix="freecode-run-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="jarvis-run-") as tmp:
             workdir = Path(tmp).resolve()
             for filename, content in {**files, main_file: code}.items():
                 path = (workdir / filename).resolve()
@@ -1129,7 +1221,7 @@ class MCPServerWorkspace:
         def install_package(packages: str) -> str:
             """Install Python packages the task needs, e.g. after an import
             fails with ModuleNotFoundError. The user is asked to approve
-            first. They go into freecode's own Python: import them from the
+            first. They go into jarvis's own Python: import them from the
             next step on.
 
             Args:

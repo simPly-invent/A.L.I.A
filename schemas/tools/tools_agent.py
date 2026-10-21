@@ -5,6 +5,7 @@ import json
 import keyword
 import os
 import re
+import shlex
 from typing import Any, NamedTuple
 
 from ..extracted_code import ExtractedCode
@@ -19,6 +20,15 @@ PYTHON_FENCE_LANGS = {
 PYTHON_TOOL_NAMES = {"python", "ipython", "code", "execute", "run_python",
                      "execute_python", "code_interpreter"}
 PYTHON_TOOL_ARGS = ("code", "script", "source", "input")
+# Tool names for "run this shell command" (gpt-oss calls `exec` with
+# cmd=["bash", "-lc", "ls"]): mapped to run_command, not Python's exec.
+SHELL_TOOL_NAMES = {"exec", "bash", "shell", "sh", "terminal", "run_shell",
+                    "shell_exec", "execute_command", "run_command"}
+SHELL_TOOL_ARGS = ("command", "cmd", "commands", "script")
+SHELLS = {"bash", "sh", "zsh"}
+# A line where the model starts writing the sandbox's answer itself.
+INVENTED_OBSERVATION = re.compile(
+    r"^\s*(?:`{3,}\s*)?(?P<obs>Observation:)", re.M)
 TOOL_CALL_MARKERS = ("<tool_call>", "<invoke", "<function", "Action Input:",
                      "```")
 RAW_ARGUMENTS = re.compile(
@@ -37,7 +47,9 @@ def create_newcontext(current_context: str, original_prompt: str,
         f"Original task: {original_prompt}\n"
         f"Last output it produced (possibly incomplete):\n{tail}\n"
         "Continue from there, in the same format. Do not restart from scratch "
-        "and do not mention this handover."
+        "and do not mention this handover.\n"
+        "Write your answer to the user in the language of the original task "
+        "above, even if the output before it is in another language."
     )
 
 
@@ -88,6 +100,24 @@ def python_tool_code(name: str, args: Any) -> str | None:
     return args if isinstance(args, str) and args.strip() else None
 
 
+def shell_tool_code(name: str, args: Any) -> str | None:
+    """A call to a generic shell tool as run_command(...), or None."""
+    if name.rsplit(".", 1)[-1] not in SHELL_TOOL_NAMES:
+        return None
+    if isinstance(args, dict):
+        args = next((args[key] for key in SHELL_TOOL_ARGS if key in args),
+                    None)
+    if isinstance(args, list) and all(isinstance(a, str) for a in args):
+        if (len(args) >= 3 and args[0].rsplit("/", 1)[-1] in SHELLS
+                and args[1] in ("-c", "-lc")):
+            args = args[2]
+        else:
+            args = shlex.join(args)
+    if not isinstance(args, str) or not args.strip():
+        return None
+    return f"result = run_command({args!r})\nprint(result)"
+
+
 def looks_like_tool_call(text: str) -> bool:
     """True when `text` tries to call a tool or run code, even badly."""
     return any(marker in text for marker in TOOL_CALL_MARKERS)
@@ -96,6 +126,8 @@ def looks_like_tool_call(text: str) -> bool:
 def to_python_call(name: str, args: Any = None) -> str:
     """Turn a tool call into Python that prints its result."""
     code = python_tool_code(name, args)
+    if code is None:
+        code = shell_tool_code(name, args)
     if code is not None:
         return code
     name = name.rsplit(".", 1)[-1]
@@ -140,6 +172,28 @@ def tool_call_from_json(obj: Any) -> tuple[str, Any] | None:
     return obj["name"], args
 
 
+def echo_last_expression(code: str) -> str:
+    """`code` printing the value of its last line when that line is a bare
+    expression, as a Python prompt does: `read_file("a.py")` alone printed
+    nothing, and weak models then took the file as read."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    if not tree.body or not isinstance(tree.body[-1], ast.Expr):
+        return code
+    value = tree.body[-1].value
+    if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+            and value.func.id in ("print", "final_answer")):
+        return code
+    tree.body[-1:] = ast.parse(
+        "_ = None\nif _ is not None:\n    print(_)").body
+    assign = tree.body[-2]
+    assert isinstance(assign, ast.Assign)
+    assign.value = value
+    return ast.unparse(ast.fix_missing_locations(tree))
+
+
 def is_valid_python(code: str) -> bool:
     try:
         ast.parse(code)
@@ -169,8 +223,12 @@ def split_blocks(text: str) -> list[Block]:
             continue
         fence, lang = opening
         start = i + 1
+        # A line starting with the fence closes the block even with text
+        # after it ("```Observation:"): it is never valid code anyway.
         ends = [j for j in range(start, len(lines))
-                if lines[j].strip() == fence]
+                if lines[j].lstrip().startswith(fence)
+                and lines[j].lstrip()[len(fence):len(fence) + 1]
+                != fence[0]]
         if not ends:
             blocks.append(Block(lang, "".join(lines[start:]), False))
             break
@@ -349,6 +407,10 @@ def extract_unfenced_code(text: str) -> ExtractedCode | None:
 def extract_code(text: str) -> ExtractedCode | None:
     """Extract the code to run from an LLM answer, whatever its format."""
     text = text.replace(END_CODE, "")
+    # Whatever follows an Observation the model wrote itself is invented.
+    invented = INVENTED_OBSERVATION.search(text)
+    if invented is not None:
+        text = text[:invented.start("obs")]
     for extractor in (extract_python_block, extract_xml_call,
                       extract_hermes_call, extract_react_call,
                       extract_unfenced_code):

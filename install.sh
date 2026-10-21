@@ -1,11 +1,11 @@
 #!/bin/sh
-# Installe freecode : curl -fsSL https://raw.githubusercontent.com/simPly-invent/freecode/main/install.sh | sh
+# Installe jarvis : curl -fsSL https://raw.githubusercontent.com/simPly-invent/jarvis/main/install.sh | sh
 # Relancer la meme commande met a jour l'installation.
 set -eu
 
-REPO="${FREECODE_REPO:-https://github.com/simPly-invent/freecode.git}"
-BRANCH="${FREECODE_BRANCH:-main}"
-DIR="${FREECODE_DIR:-$HOME/.freecode}"
+REPO="${JARVIS_REPO:-https://github.com/simPly-invent/jarvis.git}"
+BRANCH="${JARVIS_BRANCH:-main}"
+DIR="${JARVIS_DIR:-$HOME/.jarvis}"
 BIN_DIR="$HOME/.local/bin"
 
 command -v git >/dev/null 2>&1 || { echo "git est requis." >&2; exit 1; }
@@ -53,13 +53,13 @@ else
 fi
 
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/freecode" <<EOF
+cat > "$BIN_DIR/jarvis" <<EOF
 #!/bin/sh
-exec uv run --quiet --project "$DIR" --env-file "$ENV_FILE" freecode "\$@"
+exec uv run --quiet --project "$DIR" --env-file "$ENV_FILE" jarvis "\$@"
 EOF
-chmod +x "$BIN_DIR/freecode"
+chmod +x "$BIN_DIR/jarvis"
 
-echo "freecode installe dans $BIN_DIR/freecode"
+echo "jarvis installe dans $BIN_DIR/jarvis"
 case ":$PATH:" in
 	*":$BIN_DIR:"*) ;;
 	*) echo "Ajoute $BIN_DIR a ton PATH : echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;

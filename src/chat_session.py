@@ -28,11 +28,14 @@ from schemas import (
     VERIFIED,
     extract_code,
 )
-from schemas.models_config import AUTHORIZED_LLM
 from schemas.tools.limits import (
     CHAT_ANSWER_CHARS,
+    CHAT_BROKEN_EDITS,
     CHAT_HISTORY_CHARS,
     CHAT_MAX_CHECKS,
+    CHAT_VERIFY_ROUNDS,
+    CHAT_REPEAT_EDITS,
+    CHAT_REPEAT_STEPS,
     CHAT_STALL_STEPS,
     CHARS_PER_TOKEN,
     CHECK_REQUEST_CHARS,
@@ -53,7 +56,8 @@ from .command_allowlist import (
     command_prefix,
     literal_commands,
 )
-from .display_func import show_check, show_step
+from .display_func import show_check, show_step, show_verify
+from .turn_check import TurnCheck, failing_tests
 
 MAX_ACTION_CHARS = 60
 WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
@@ -90,6 +94,31 @@ LOOP_MESSAGE = (
     "going in circles. Change your approach, or answer the user with what "
     "blocks you.]"
 )
+PROVIDER_ERROR_CHARS = 300
+VERIFY_MESSAGE = (
+    "[jarvis checked your answer against the project, and it does not "
+    "match:\n{problems}\nFix this with code steps, then answer again. "
+    "Answer in the user's language.]"
+)
+TEST_COMMAND = "pytest -q -x -p no:cacheprovider"
+UNVERIFIED_MESSAGE = (
+    "[You wrote {verified}, but {reason}: nothing was verified. Check "
+    "now.]\n\n"
+)
+REPEAT_EDIT_MESSAGE = (
+    "\n[You already ran this exact edit in this turn: running it again "
+    "changes the file again instead of fixing it. Read the file around the "
+    "change with read_file before you edit it.]"
+)
+BROKEN_FILE_MESSAGE = (
+    "\n[{path} still does not parse after {count} edits in a row: patching "
+    "it is not working. Read it whole with read_file, then rewrite it "
+    "entirely, correctly indented, with write_file.]"
+)
+# What write_file / edit_file answer, to follow each file's syntax.
+SYNTAX_ERROR_RE = re.compile(r"Warning: (\S+) now has a syntax error")
+WRITTEN_RE = re.compile(
+    r"Successfully edited (\S+)\.(?:\s|$)|(?:Created|Overwrote) (\S+) \(")
 REFUSED_MESSAGE = (
     "[The user refused to run this step.{reason} Do not run it again as "
     "is: change your approach, or answer the user to ask what to do.]"
@@ -105,6 +134,41 @@ def changes_files(code: str, calls: list[str]) -> bool:
     """True when a step wrote, edited or deleted something."""
     return (any(call.startswith(WRITE_TOOLS) for call in calls)
             or WRITES_IN_CODE.search(code) is not None)
+
+
+def edit_loop(code: str, observation: str, repeats: dict[str, int],
+              broken: dict[str, int]) -> tuple[str, str | None]:
+    """Note for a step that edits in circles, and why to stop the turn.
+
+    Two loops the step/observation check misses, since every pass changes
+    the file and so the observation: the same edit run again, and a file
+    that keeps not parsing whatever is patched into it. `repeats` and
+    `broken` are the turn's counts, updated here.
+    """
+    key = " ".join(code.split())
+    repeats[key] = repeats.get(key, 0) + 1
+    failing = set(SYNTAX_ERROR_RE.findall(observation))
+    written = {a or b for a, b in WRITTEN_RE.findall(observation)}
+    for path in written - failing:
+        broken.pop(path, None)
+    for path in failing:
+        broken[path] = broken.get(path, 0) + 1
+    if repeats[key] >= CHAT_REPEAT_EDITS:
+        return "", f"the same edit was run {repeats[key]} times"
+    note = REPEAT_EDIT_MESSAGE if repeats[key] > 1 else ""
+    for path, count in broken.items():
+        if count >= 2 * CHAT_BROKEN_EDITS:
+            return note, f"{path} still does not parse after {count} edits"
+        if count >= CHAT_BROKEN_EDITS:
+            note += BROKEN_FILE_MESSAGE.format(path=path, count=count)
+    return note, None
+
+
+def step_failed(observation: str) -> bool:
+    """True when a step's observation reports an error."""
+    return ("Traceback (most recent call last)" in observation
+            or any(line.startswith("error: ")
+                   for line in observation.splitlines()))
 
 
 def answer_text(text: str) -> str | None:
@@ -167,6 +231,8 @@ class ChatSession(AgentLoop):
         # unless the allowlist covers every command it runs.
         self.confirm_commands = True
         self.allowlist = CommandAllowlist()
+        # Project state at the start of the turn, for the end-of-turn check.
+        self.turn_check: TurnCheck | None = None
         # Append the checkers' report to the steps that edit files.
         self.diagnostics = True
         # Asked before each step when confirm_steps is on: gets the code,
@@ -292,18 +358,35 @@ class ChatSession(AgentLoop):
         limit = self.conf.max_wall_time_seconds
         self.deadline_at = (time.monotonic() + limit - EXIT_MARGIN_SECONDS
                             if limit is not None else float("inf"))
-        if self.conf.model_name != self.preferred_model:
-            self.switch_model(self.preferred_model)
+        # The chosen model, or else the first one still answering: models
+        # that hit their limit stay out of the list until it resets.
+        available = self.available_models()
+        model = (self.preferred_model
+                 if self.preferred_model in available or not available
+                 else available[0])
+        if self.conf.model_name != model:
+            self.switch_model(model)
             self.rotator.reset_key(self.conf.llm.api_key_env)
         self.system_prompt = self.build_prompt()
+        self.turn_check = TurnCheck(self.root) if self.use_tools else None
         self.task = text
         self.context = ""
         self.handover = False
         self.exhausted = []
         self.paused = False
         self.fallback_models = [] if NO_FALLBACK else [
-            model for model in AUTHORIZED_LLM
-            if model != self.conf.model_name]
+            model for model in available if model != self.conf.model_name]
+
+    def run_tests(self) -> str | None:
+        """Run the project's tests for the end-of-turn check: their
+        failing output, "" when they pass, None when they may not run."""
+        if ("run_command" not in self.tool_names
+                or self.confirm_commands
+                and not self.allowlist.allows(TEST_COMMAND)):
+            return None
+        result = self.conf.sandbox.execute(
+            f"print(run_command({TEST_COMMAND!r}))")
+        return None if result.error else failing_tests(result.stdout or "")
 
     def check_message(self, request: str) -> str:
         """Ask the model to verify its work against `request`."""
@@ -324,7 +407,12 @@ class ChatSession(AgentLoop):
         checks = 0
         idle_steps = 0
         stall_warnings = 0
-        seen_steps: set[tuple[str, str]] = set()
+        seen_steps: dict[tuple[str, str], int] = {}
+        last_failed = False
+        steps_since_check = 0
+        verify_rounds = 0
+        repeats: dict[str, int] = {}
+        broken: dict[str, int] = {}
         try:
             limit = self.conf.max_iterations
             steps = (itertools.count(1) if limit is None
@@ -339,18 +427,37 @@ class ChatSession(AgentLoop):
                 if answer is None:
                     code, observation, answer = self.execute(result.text)
                     calls = tool_calls(code, self.tool_names)
+                    stop = None
                     if any(call.startswith(WRITE_TOOLS) for call in calls):
                         wrote = True
                         report = self.diagnostics_report()
                         if report:
                             observation += f"\n{report}"
+                        note, stop = edit_loop(code, observation, repeats,
+                                               broken)
+                        observation += note
+                    if code and self.turn_check is not None:
+                        files = self.turn_check.step_report(code)
+                        if files:
+                            observation += f"\n{files}"
                     show_step(step, code, observation)
                     actions += calls
+                    if stop is not None:
+                        answer = (f"[turn stopped: {stop}, the agent was "
+                                  "going in circles; /undo puts the files "
+                                  "back]")
+                        break
                     ran_code = ran_code or bool(code)
+                    steps_since_check += 1
+                    last_failed = step_failed(observation)
                     key = (" ".join(code.split()), observation)
-                    if key in seen_steps:
+                    seen_steps[key] = seen_steps.get(key, 0) + 1
+                    if seen_steps[key] >= CHAT_REPEAT_STEPS:
+                        answer = (f"[turn stopped: the same step gave the "
+                                  f"same result {seen_steps[key]} times]")
+                        break
+                    if seen_steps[key] > 1:
                         observation += LOOP_MESSAGE
-                    seen_steps.add(key)
                     if changes_files(code, calls):
                         idle_steps = stall_warnings = 0
                     else:
@@ -366,10 +473,54 @@ class ChatSession(AgentLoop):
                         message = (STALL_MESSAGE if stall_warnings == 1
                                    else STALL_ANSWER_MESSAGE)
                         observation += message.format(steps=steps_idle)
+                if answer is not None and self.turn_check is not None:
+                    # Like a failed step: an answer the facts contradict
+                    # goes back to the model, and the loop goes on.
+                    claim = answer.lstrip()
+                    if claim.startswith(VERIFIED):
+                        claim = claim[len(VERIFIED):]
+                    problems = self.turn_check.problems(text, claim,
+                                                        self.run_tests)
+                    if problems and verify_rounds < CHAT_VERIFY_ROUNDS:
+                        verify_rounds += 1
+                        steps_since_check = 0
+                        show_verify(verify_rounds, CHAT_VERIFY_ROUNDS,
+                                    problems)
+                        content = VERIFY_MESSAGE.format(problems="\n".join(
+                            f"- {problem}" for problem in problems))
+                        if observation:
+                            content = (f"Observation:\n{observation}\n\n"
+                                       f"{content}")
+                        messages += [
+                            {"role": "assistant", "content": result.text},
+                            {"role": "user", "content": content},
+                        ]
+                        continue
+                    if problems:
+                        answer = claim.strip() + "\n\n[controle jarvis : " + (
+                            " ; ".join(problem.splitlines()[0]
+                                       for problem in problems)) + "]"
+                        break
+                    if self.turn_check.tests_passed and checks:
+                        # Facts beat words: jarvis ran the tests itself.
+                        # One review of the request is still needed: the
+                        # tests rarely cover every requirement.
+                        answer = claim.strip()
+                        break
                 if answer is not None:
+                    unverified = ""
                     if answer.lstrip().startswith(VERIFIED):
                         answer = answer.lstrip()[len(VERIFIED):].strip()
-                        break
+                        # The model's word is not enough: a check needs a
+                        # step run after the request, that did not fail.
+                        reason = ("your last step failed" if last_failed
+                                  else "you ran no step since the request "
+                                  "to check" if checks
+                                  and not steps_since_check else "")
+                        if not reason:
+                            break
+                        unverified = UNVERIFIED_MESSAGE.format(
+                            verified=VERIFIED, reason=reason)
                     if (not self.check_work or not ran_code
                             or checks >= CHAT_MAX_CHECKS):
                         if checks:
@@ -377,8 +528,9 @@ class ChatSession(AgentLoop):
                                        "verification(s)]")
                         break
                     checks += 1
+                    steps_since_check = 0
                     show_check(checks, CHAT_MAX_CHECKS)
-                    content = self.check_message(text)
+                    content = unverified + self.check_message(text)
                     if observation:
                         content = f"Observation:\n{observation}\n\n{content}"
                     messages += [
@@ -396,7 +548,12 @@ class ChatSession(AgentLoop):
         except AgentLoopError as error:
             answer = f"[turn stopped: {error}]"
         except httpx.HTTPError as error:
-            answer = f"[provider error: {error}]"
+            detail = ""
+            if isinstance(error, httpx.HTTPStatusError):
+                # The provider says why in the body: keep it, or a 400
+                # cannot be diagnosed.
+                detail = f" {error.response.text[:PROVIDER_ERROR_CHARS]}"
+            answer = f"[provider error: {error}{detail}]"
         except KeyboardInterrupt:
             answer = "[turn interrupted]"
         finally:
