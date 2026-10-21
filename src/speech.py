@@ -47,6 +47,38 @@ INLINE_CODE = re.compile(r"`([^`\n]*)`")
 LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 URL = re.compile(r"https?://\S+")
 MARKUP = re.compile(r"^\s*(?:#+|>|[-*+]|\d+[.)]|\|)\s*|[*_~|]+", re.MULTILINE)
+# Words the French voice says wrong, mostly English ones, written the way
+# they sound in French. Keys are lowercase; the longest match wins.
+PRONUNCIATIONS = {
+    "jarvis": "Jarvice",
+    # git
+    "git": "guite", "github": "guite heub", "commit": "commite",
+    "commits": "commites", "push": "pouche", "pull": "poule",
+    "pull request": "poule ricouest", "merge": "meurdje",
+    "branch": "branntche", "feature": "fitcheur", "release": "rilize",
+    "readme": "ride mi",
+    # code
+    "bug": "beug", "bugs": "beugues", "debug": "dibeug", "fix": "fixe",
+    "build": "bilde", "deploy": "diploï", "framework": "frèmeweurk",
+    "backend": "bakènde", "frontend": "fronnte ènde",
+    "workflow": "weurkflo", "update": "eupdéte", "check": "tchèque",
+    "refactor": "rifactor", "token": "tokène", "tokens": "tokènes",
+    "prompt": "prommpte", "log": "logue", "logs": "logues",
+    "string": "strinng", "array": "arré", "callback": "colbak",
+    "endpoint": "ènndpoïnte", "timeout": "taïmaoute", "thread": "srède",
+    "worker": "weurkeur", "hook": "houk", "lint": "linnte",
+    "linter": "linnteur", "input": "inepoute", "output": "aoutepoute",
+    "layout": "léaoute", "design": "dizaïne", "provider": "provaïdeur",
+    "rate limit": "réte limite", "sandbox": "sannde boxe",
+    "true": "trou", "false": "folse",
+    # tools
+    "python": "païtonne", "javascript": "djavascripte",
+    "typescript": "taïpscripte", "shell": "chèle", "docker": "dokeur",
+    "api": "A P I", "json": "djé sonne", "email": "imèle",
+}
+WORDS = re.compile(r"\b(" + "|".join(
+    sorted(map(re.escape, PRONUNCIATIONS), key=len, reverse=True))
+    + r")\b", re.IGNORECASE)
 TAG = re.compile(r"^\s*\[(?:verified|not verified)[^\]]*\]\s*", re.IGNORECASE)
 
 _lock = threading.Lock()
@@ -122,6 +154,7 @@ def spoken_text(answer: str) -> str:
     text = URL.sub(" ", text)
     text = MARKUP.sub("", text)
     text = " ".join(text.split())
+    text = WORDS.sub(lambda word: PRONUNCIATIONS[word[0].lower()], text)
     if len(text) > MAX_SPOKEN_CHARS:
         text = text[:MAX_SPOKEN_CHARS].rsplit(" ", 1)[0] + "..."
     return text if re.search(r"[^\W\d_]{2}", text) else ""
