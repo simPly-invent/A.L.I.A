@@ -309,6 +309,8 @@ def main() -> None:
         session.confirm_steps = args.confirm
         session.confirm_commands = not args.allow_shell
         session.voice = not args.no_voice
+        if session.voice:
+            speech.warm_up()
         if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
             session.approve = approve_step
             repl(session)

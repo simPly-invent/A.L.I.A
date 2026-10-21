@@ -35,6 +35,13 @@ PIPER_MODEL = PIPER_DIR / "fr_FR-upmc-medium.onnx"
 PIPER_SPEAKER = 1  # "pierre"; 0 is "jessica"
 # Below 1 speaks faster: 0.9 is about 10% quicker, still easy to follow.
 PIPER_LENGTH_SCALE = 0.9
+# Each sentence starts on its first word: Piper's leading silence is cut,
+# its trailing one shortened to a breath (seconds).
+SILENCE_LEVEL = 300
+LEAD_SECONDS = 0.01
+TAIL_SECONDS = 0.12
+# Silence added between two sentences: a pause, not a gap.
+PAUSE_SECONDS = 0.25
 CODE_BLOCK = re.compile(r"(```|~~~).*?(\1|\Z)", re.DOTALL)
 INLINE_CODE = re.compile(r"`([^`\n]*)`")
 LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
@@ -76,6 +83,25 @@ def piper_voice() -> Any:
     return PiperVoice.load(str(PIPER_MODEL))
 
 
+def warm_up() -> None:
+    """Load the Piper voice in the background, so the first answer is
+    read as soon as it arrives."""
+    if piper_ready():
+        threading.Thread(target=piper_voice, daemon=True).start()
+
+
+def trimmed(chunk: Any) -> bytes:
+    """The sentence's audio without the silence around it."""
+    audio = chunk.audio_int16_array.reshape(-1)
+    loud = (abs(audio) > SILENCE_LEVEL).nonzero()[0]
+    if not len(loud):
+        return b""
+    rate = chunk.sample_rate * chunk.sample_channels
+    start = max(0, int(loud[0]) - int(LEAD_SECONDS * rate))
+    end = min(len(audio), int(loud[-1]) + int(TAIL_SECONDS * rate))
+    return audio[start:end].tobytes()
+
+
 def voice_args(command: str) -> list[str]:
     """Options choosing the voice; none when `say` lacks the voice."""
     voice = os.environ.get(VOICE_ENV) or DEFAULT_VOICE[command]
@@ -111,40 +137,64 @@ def stop() -> None:
         _player = None
 
 
-def play(command: list[str], generation: int) -> bool:
-    """Run `command` unless stop() was called since `generation`; wait
-    for it from a Piper thread. False once the reading was stopped."""
+def start(command: list[str],
+          generation: int) -> subprocess.Popen[bytes] | None:
+    """Run `command` unless stop() was called since `generation`."""
     global _player
     with _lock:
         if generation != _generation:
-            return False
+            return None
         _player = subprocess.Popen(
             command, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        player = _player
+        return _player
+
+
+def play(command: list[str], generation: int) -> bool:
+    """start() and wait for the end; False once the reading was stopped."""
+    player = start(command, generation)
+    if player is None:
+        return False
     player.wait()
     return generation == _generation
 
 
+def write_wav(path: Path, chunk: Any, frames: bytes) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setframerate(chunk.sample_rate)
+        wav.setsampwidth(chunk.sample_width)
+        wav.setnchannels(chunk.sample_channels)
+        wav.writeframes(frames)
+
+
 def read_with_piper(text: str, generation: int) -> None:
-    """Synthesize sentence by sentence and play each one as it is ready,
-    so a long answer starts at once."""
+    """Play the first sentence as soon as it is ready, and synthesize the
+    rest into one file meanwhile: starting the player costs over half a
+    second, so one player per sentence would leave a gap before each."""
     from piper import SynthesisConfig
     config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
                              length_scale=PIPER_LENGTH_SCALE)
-    player = audio_player()
+    player = str(audio_player())
     with tempfile.TemporaryDirectory(prefix="jarvis-voice-") as tmp:
         try:
-            chunks = piper_voice().synthesize(text, syn_config=config)
-            for index, chunk in enumerate(chunks):
-                path = Path(tmp) / f"{index}.wav"
-                with wave.open(str(path), "wb") as wav:
-                    wav.setframerate(chunk.sample_rate)
-                    wav.setsampwidth(chunk.sample_width)
-                    wav.setnchannels(chunk.sample_channels)
-                    wav.writeframes(chunk.audio_int16_bytes)
-                if not play([str(player), str(path)], generation):
-                    return
+            chunks = iter(piper_voice().synthesize(text, syn_config=config))
+            first = next(chunks, None)
+            if first is None:
+                return
+            write_wav(Path(tmp) / "first.wav", first, trimmed(first))
+            playing = start([player, str(Path(tmp) / "first.wav")],
+                            generation)
+            if playing is None:
+                return
+            rest = [chunk for chunk in chunks]
+            if rest:
+                pause = bytes(2 * int(PAUSE_SECONDS * first.sample_rate
+                                      * first.sample_channels))
+                write_wav(Path(tmp) / "rest.wav", first,
+                          pause.join(trimmed(chunk) for chunk in rest))
+            playing.wait()
+            if rest:
+                play([player, str(Path(tmp) / "rest.wav")], generation)
         except Exception:  # noqa: BLE001  (the voice must not stop a turn)
             return
 
