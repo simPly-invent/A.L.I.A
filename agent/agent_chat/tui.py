@@ -843,9 +843,8 @@ class JarvisApp(App[None]):
                 session.voice = arg == "on"
             if not session.voice:
                 speech.stop()
-            self.notify(f"voix : {'on' if session.voice else 'off'}"
-                        if speech.tts_command() else
-                        "voix : aucune synthese vocale (say, espeak)")
+            self.system(Text(f"voix : {'on' if session.voice else 'off'}"
+                             f" | {speech.status()}", style=MUTED))
         elif name == "/diff":
             self.show_diff(arg or None)
         elif name == "/watch":
