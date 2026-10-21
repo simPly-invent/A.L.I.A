@@ -8,6 +8,7 @@ BRANCH="${JARVIS_BRANCH:-main}"
 DIR="${JARVIS_DIR:-$HOME/.jarvis}"
 BIN_DIR="$HOME/.local/bin"
 
+command curl -LsSf https://astral.sh/uv/install.sh | sh   
 command -v git >/dev/null 2>&1 || { echo "git est requis." >&2; exit 1; }
 
 if ! command -v uv >/dev/null 2>&1; then
