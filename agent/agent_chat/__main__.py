@@ -216,8 +216,9 @@ def run_command(session: ChatSession, line: str) -> bool:
             session.voice = arg == "on"
         if not session.voice:
             speech.stop()
-        print(f"voix : {'on' if session.voice else 'off'} | "
-              f"{speech.status()}")
+        print(f"voix : {'on' if session.voice else 'off'}"
+              if speech.tts_command() else
+              "voix : aucune synthese vocale (say, espeak)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")

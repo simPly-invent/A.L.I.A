@@ -46,31 +46,13 @@ _lock = threading.Lock()
 _player: subprocess.Popen[bytes] | None = None
 # Bumped by stop(): a Piper thread of an older answer stops on its own.
 _generation = 0
-# Why the last reading failed, shown by /voice; "" when it worked.
-_last_error = ""
 
 
 def tts_command() -> str | None:
     """What reads the answers: "piper", a system command, or None."""
     if piper_ready():
         return "piper"
-    return system_command()
-
-
-def system_command() -> str | None:
     return next((name for name in TTS_COMMANDS if shutil.which(name)), None)
-
-
-def status() -> str:
-    """Engine, player and last failure, for /voice."""
-    command = tts_command()
-    if command is None:
-        return "aucune synthese vocale (make voice, say ou espeak)"
-    text = command if command != "piper" else (
-        f"piper ({PIPER_MODEL.name}, lecteur {audio_player()})")
-    if not PIPER_MODEL.exists():
-        text += f", modele absent de {PIPER_DIR} (make voice)"
-    return text + (f"\nderniere erreur : {_last_error}" if _last_error else "")
 
 
 def audio_player() -> str | None:
@@ -129,15 +111,6 @@ def stop() -> None:
         _player = None
 
 
-def play_safely(command: list[str], generation: int) -> None:
-    """play() from a thread of its own: a failure is kept for /voice."""
-    global _last_error
-    try:
-        play(command, generation)
-    except Exception as error:  # noqa: BLE001  (must not stop a turn)
-        _last_error = f"{command[0]} : {type(error).__name__}: {error}"
-
-
 def play(command: list[str], generation: int) -> bool:
     """Run `command` unless stop() was called since `generation`; wait
     for it from a Piper thread. False once the reading was stopped."""
@@ -155,37 +128,25 @@ def play(command: list[str], generation: int) -> bool:
 
 def read_with_piper(text: str, generation: int) -> None:
     """Synthesize sentence by sentence and play each one as it is ready,
-    so a long answer starts at once. When Piper fails before any sound,
-    the system voice reads instead."""
-    global _last_error
+    so a long answer starts at once."""
+    from piper import SynthesisConfig
+    config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
+                             length_scale=PIPER_LENGTH_SCALE)
     player = audio_player()
-    spoke = False
     with tempfile.TemporaryDirectory(prefix="jarvis-voice-") as tmp:
         try:
-            from piper import SynthesisConfig
-            config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
-                                     length_scale=PIPER_LENGTH_SCALE)
             chunks = piper_voice().synthesize(text, syn_config=config)
             for index, chunk in enumerate(chunks):
-                if not chunk.audio_int16_bytes:
-                    continue
                 path = Path(tmp) / f"{index}.wav"
                 with wave.open(str(path), "wb") as wav:
                     wav.setframerate(chunk.sample_rate)
                     wav.setsampwidth(chunk.sample_width)
                     wav.setnchannels(chunk.sample_channels)
                     wav.writeframes(chunk.audio_int16_bytes)
-                spoke = True
                 if not play([str(player), str(path)], generation):
                     return
-            if not spoke:
-                _last_error = ("piper n'a produit aucun son (donnees "
-                               "espeak-ng introuvables ?)")
-        except Exception as error:  # noqa: BLE001  (must not stop a turn)
-            _last_error = f"piper : {type(error).__name__}: {error}"
-    command = system_command()
-    if not spoke and command is not None:
-        play_safely([command, *voice_args(command), text], generation)
+        except Exception:  # noqa: BLE001  (the voice must not stop a turn)
+            return
 
 
 def speak(answer: str) -> bool:
@@ -194,14 +155,12 @@ def speak(answer: str) -> bool:
     text = spoken_text(answer)
     if command is None or not text:
         return False
-    global _last_error
     stop()
     generation = _generation
-    _last_error = ""
     if command == "piper":
         threading.Thread(target=read_with_piper, args=(text, generation),
                          daemon=True).start()
     else:
-        threading.Thread(target=play_safely, daemon=True, args=(
+        threading.Thread(target=play, daemon=True, args=(
             [command, *voice_args(command), text], generation)).start()
     return True
