@@ -129,6 +129,8 @@ SPINNER_WIDTH = 8
 THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
     "Brewing", "Mijotage", "Cogitating", "Tinkering", "Deliberating",
+    "Fucking", "Linting", "Fisting", "J'aime mon createur", "Noapascaling",
+    "Fmaudhuing", "Tgascing", "Me fait pas confiance vraiment" 
 ]
 WORD_SECONDS = 3.0
 INTERRUPT_WINDOW_SECONDS = 3.0
