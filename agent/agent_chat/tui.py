@@ -45,6 +45,7 @@ from schemas.tools.limits import (
     WATCH_QUIET_SECONDS,
     WATCH_RETRY_SECONDS,
 )
+from src import speech
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, set_listener
@@ -86,6 +87,7 @@ COMMANDS = [
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
+    ("/voice", "lit la reponse finale a voix haute, sauf le code (on|off)"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
     ("/diff", "ce que jarvis a modifie depuis le lancement"),
@@ -836,6 +838,14 @@ class JarvisApp(App[None]):
                 session.diagnostics = arg == "on"
             self.notify(f"diagnostics : "
                         f"{'on' if session.diagnostics else 'off'}")
+        elif name == "/voice":
+            if arg in ("on", "off"):
+                session.voice = arg == "on"
+            if not session.voice:
+                speech.stop()
+            self.notify(f"voix : {'on' if session.voice else 'off'}"
+                        if speech.tts_command() else
+                        "voix : aucune synthese vocale (say, espeak)")
         elif name == "/diff":
             self.show_diff(arg or None)
         elif name == "/watch":
@@ -961,6 +971,7 @@ class JarvisApp(App[None]):
     # -- agent turn -------------------------------------------------------
 
     def start_turn(self, text: str) -> None:
+        speech.stop()
         self.open_session()
         self.set_title(text)
         self.turn_agent = AGENTS[self.session.use_tools]
@@ -994,6 +1005,8 @@ class JarvisApp(App[None]):
             self.error(hide_models(answer.strip("[]")))
         else:
             self.add(Markdown(answer, classes="assistant"))
+            if self.session.voice:
+                speech.speak(answer)
         name, color = self.turn_agent
         meta = Text()
         meta.append("▣ ", style=color)

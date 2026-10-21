@@ -235,6 +235,8 @@ class ChatSession(AgentLoop):
         self.turn_check: TurnCheck | None = None
         # Append the checkers' report to the steps that edit files.
         self.diagnostics = True
+        # Read the prose of each final answer aloud (src/speech.py).
+        self.voice = True
         # Asked before each step when confirm_steps is on: gets the code,
         # returns None to run it or a refusal reason ("" for none).
         self.approve: Callable[[str], str | None] | None = None

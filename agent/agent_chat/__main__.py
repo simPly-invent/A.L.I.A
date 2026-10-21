@@ -29,6 +29,7 @@ from schemas.tools.limits import (
     NETWORK_IMPORTS,
     WORKSPACE_MCP_SERVER,
 )
+from src import speech
 from src.chat_session import ChatSession
 from src.display_func import (
     show_answer,
@@ -52,6 +53,7 @@ HELP = """\
 /allow [commande] liste ou ajoute une commande toujours autorisee
 /disallow commande retire une commande de la liste
 /diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
+/voice [on|off] lit la reponse finale a voix haute, sauf le code
 /diff [chemin] ce que jarvis a modifie depuis le lancement
 /undo          annule les modifications de fichiers du dernier tour
 /model [nom]   affiche ou change le modele
@@ -82,6 +84,8 @@ def parse_chat_args() -> argparse.Namespace:
                              "the web tools")
     parser.add_argument("--confirm", action="store_true",
                         help="ask before running each step of the agent")
+    parser.add_argument("--no-voice", action="store_true",
+                        help="do not read the final answers aloud")
     parser.add_argument("--plain", action="store_true",
                         help="line-based interface instead of the "
                              "full-screen one")
@@ -207,6 +211,14 @@ def run_command(session: ChatSession, line: str) -> bool:
         if arg in ("on", "off"):
             session.diagnostics = arg == "on"
         print(f"diagnostics : {'on' if session.diagnostics else 'off'}")
+    elif name == "/voice":
+        if arg in ("on", "off"):
+            session.voice = arg == "on"
+        if not session.voice:
+            speech.stop()
+        print(f"voix : {'on' if session.voice else 'off'}"
+              if speech.tts_command() else
+              "voix : aucune synthese vocale (say, espeak)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")
@@ -262,7 +274,11 @@ def repl(session: ChatSession) -> None:
             if not run_command(session, line):
                 return
             continue
-        show_answer(session.turn(line))
+        speech.stop()
+        answer = session.turn(line)
+        show_answer(answer)
+        if session.voice:
+            speech.speak(answer)
         show_turn_stats(session.session_in, session.session_out,
                         session.conf.model_name, session.history_tokens())
 
@@ -292,6 +308,7 @@ def main() -> None:
         session = ChatSession(conf, args.root, use_tools=not args.no_tools)
         session.confirm_steps = args.confirm
         session.confirm_commands = not args.allow_shell
+        session.voice = not args.no_voice
         if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
             session.approve = approve_step
             repl(session)
@@ -299,6 +316,7 @@ def main() -> None:
             from .tui import run_tui
             run_tui(session)
     finally:
+        speech.stop()
         sandbox.close()
 
 
