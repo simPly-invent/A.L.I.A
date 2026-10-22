@@ -11,6 +11,9 @@ dependencies = [
     "mcp-types>=2.0.0",
     "textual>=8.2.8",
     "piper-tts>=1.8",
+    "coqui-tts[codec]>=0.27 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "torch>=2.5 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "torchaudio>=2.5 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 
 [project.scripts]
@@ -34,8 +37,8 @@ testpaths = ["tests"]
 exclude = ["^\\.venv/"]
 
 [[tool.mypy.overrides]]
-# Third-party package that ships no type information.
-module = ["dill.*"]
+# Third-party packages that ship no type information.
+module = ["dill.*", "TTS.*"]
 ignore_missing_imports = true
 
 [tool.ruff.lint.per-file-ignores]

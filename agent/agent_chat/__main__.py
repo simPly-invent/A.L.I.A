@@ -10,6 +10,7 @@ import argparse
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 from agent import (
@@ -44,6 +45,7 @@ except ImportError:
     pass
 
 FORK_SAFETY_ENV = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
+VOICE_BAR_WIDTH = 30
 HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
@@ -214,11 +216,14 @@ def run_command(session: ChatSession, line: str) -> bool:
     elif name == "/voice":
         if arg in ("on", "off"):
             session.voice = arg == "on"
-        if not session.voice:
-            speech.stop()
-        print(f"voix : {'on' if session.voice else 'off'}"
-              if speech.tts_command() else
-              "voix : aucune synthese vocale (say, espeak)")
+        if session.voice:
+            speech.warm_up()
+            wait_for_voice()
+        else:
+            speech.unload()
+        engine = speech.tts_command()
+        print(f"voix : {'on' if session.voice else 'off'} ({engine})"
+              if engine else "voix : aucune synthese vocale (say, espeak)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")
@@ -258,10 +263,30 @@ def run_command(session: ChatSession, line: str) -> bool:
     return True
 
 
+def wait_for_voice() -> None:
+    """Show the voice warm-up as a bar until it is ready; Ctrl+C stops
+    waiting, the voice goes on loading."""
+    shown = False
+    try:
+        while (progress := speech.warming()) is not None:
+            fraction, step = progress
+            filled = round(fraction * VOICE_BAR_WIDTH)
+            print(f"\rvoix  [{'#' * filled}{'.' * (VOICE_BAR_WIDTH - filled)}]"
+                  f" {int(fraction * 100):3d}%  {step}\033[K", end="",
+                  flush=True)
+            shown = True
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    if shown:
+        print("\r\033[K", end="", flush=True)
+
+
 def repl(session: ChatSession) -> None:
     mode = "agent" if session.use_tools else "chat"
     print(f"jarvis sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
+    wait_for_voice()
     while True:
         try:
             line = read_message(session.suggestion)

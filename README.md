@@ -27,7 +27,7 @@ The pieces can be run on their own:
 ```bash
 make keys           # (re)enter the API keys, stored in .env (chmod 600)
 make alias          # add or update the `jarvis` alias in ~/.zshrc
-make voice          # download the French voice that reads the answers (~75 MB)
+make voice          # download the French voices that read the answers (~75 MB, ~2 GB more on Apple Silicon)
 ```
 
 `make keys` asks for every `*_API_KEY` of `.env.example` (Groq, Gemini,
@@ -62,7 +62,7 @@ In the chat:
 | `/allow [command]` | list the commands that never ask (in `~/.config/jarvis/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
 | `/disallow command` | remove a command from that list |
 | `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
-| `/voice [on\|off]` | read the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). The voice is Piper's French "pierre", downloaded by `make voice`; without it `say` on macOS (Thomas, or `JARVIS_VOICE`), `espeak` elsewhere |
+| `/voice [on\|off]` | read the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). On Apple Silicon the voice is XTTS-v2's "Damien Black" on the GPU (about 2 GB, non-commercial CPML license): it warms up for about a minute at startup and after `/voice on`, a bar replacing the prompt meanwhile, and `/voice off` frees it. Elsewhere, or with `JARVIS_TTS=piper`, Piper's French "pierre". `make voice` downloads them; without either, `say` on macOS (Thomas, or `JARVIS_VOICE`), `espeak` elsewhere |
 | `/model [name]`| show or change the model                            |
 | `/models`      | list the allowed models                             |
 | `/keys`        | API key rotation per provider                       |

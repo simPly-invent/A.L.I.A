@@ -1,7 +1,5 @@
 MODEL ?= qwen/qwen3.8-27b
 ENV_FILE ?= $(CURDIR)/.env
-PIPER_DIR ?= $(HOME)/.cache/jarvis/piper
-PIPER_URL = https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/fr/fr_FR/upmc/medium/fr_FR-upmc-medium
 RC ?= $(HOME)/.$(notdir $(shell echo $$SHELL))rc
 JARVIS_ALIAS = alias jarvis='uv run --project $(CURDIR) --env-file $(ENV_FILE) jarvis'
 
@@ -51,15 +49,11 @@ alias:
 	@echo "$(JARVIS_ALIAS)" >> $(RC)
 	@echo "Alias jarvis ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
 
-# French voice reading the answers (src/speech.py), about 75 MB.
+# French voices reading the answers, named in src/speech.py: Piper
+# everywhere (about 75 MB), XTTS too on Apple Silicon (about 2 GB,
+# non-commercial). jarvis downloads them itself otherwise, on first use.
 voice:
-	@mkdir -p $(PIPER_DIR)
-	@for ext in onnx onnx.json; do \
-		test -s $(PIPER_DIR)/fr_FR-upmc-medium.$$ext || \
-		curl -fL --progress-bar -o $(PIPER_DIR)/fr_FR-upmc-medium.$$ext \
-			$(PIPER_URL).$$ext; \
-	done
-	@echo "Voix installee dans $(PIPER_DIR)"
+	@uv run python -c "from src import speech; speech.download_voices()"
 
 
 banner:

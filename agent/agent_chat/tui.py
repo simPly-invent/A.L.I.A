@@ -127,6 +127,7 @@ TOOL_ICONS = [
 WATCH_SHOWN_FILES = 4
 ERROR_PREFIXES = ("[provider error", "[turn stopped", "[turn interrupted")
 SPINNER_WIDTH = 8
+VOICE_BAR_WIDTH = 40
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
@@ -281,6 +282,7 @@ class PromptArea(Vertical):
         with Vertical(classes="box"):
             yield PromptInput(self)
             yield Static(classes="agentline")
+        yield Static(classes="voiceload")
         with Horizontal(classes="hints"):
             yield Static(classes="hint-left")
             yield Static(classes="hint-right")
@@ -300,6 +302,24 @@ class PromptArea(Vertical):
     def on_mount(self) -> None:
         self.completion.display = False
         self.refresh_status()
+
+    def show_voice_loading(self, progress: tuple[float, str] | None) -> None:
+        """The voice warm-up bar in place of the prompt box, or the box
+        back once the voice is ready (progress None)."""
+        load = self.query_one(".voiceload", Static)
+        self.query_one(".box").display = progress is None
+        load.display = progress is not None
+        if progress is None:
+            return
+        fraction, step = progress
+        filled = round(fraction * VOICE_BAR_WIDTH)
+        bar = Text()
+        bar.append("voix  ", style=f"bold {PRIMARY}")
+        bar.append("█" * filled, style=PRIMARY)
+        bar.append("░" * (VOICE_BAR_WIDTH - filled), style=SUBTLE)
+        bar.append(f"  {int(fraction * 100)}%", style=TEXT)
+        bar.append(f"\n{step}…", style=MUTED)
+        load.update(bar)
 
     def refresh_status(self) -> None:
         app: JarvisApp = self.app  # type: ignore[assignment]
@@ -550,6 +570,8 @@ class JarvisApp(App[None]):
     PromptArea PromptInput .text-area--placeholder {{ color: {MUTED}; }}
     PromptArea PromptInput .text-area--cursor-line {{ background: {PANEL}; }}
     PromptArea .agentline {{ height: 1; margin-top: 1; }}
+    PromptArea .voiceload {{ height: auto; background: {PANEL}; padding: 1 2;
+                             display: none; border-left: outer {PRIMARY}; }}
     PromptArea .hints {{ height: 1; margin-top: 1; }}
     PromptArea .hint-left {{ width: 1fr; }}
     PromptArea .hint-right {{ width: auto; }}
@@ -608,6 +630,8 @@ class JarvisApp(App[None]):
         self.spinner_frame = 0
         self.word_offset = 0
         self.title_set = False
+        # The voice warm-up bar is shown in place of the prompt box.
+        self.voice_loading = False
         self.main_thread = threading.get_ident()
         # Mentor panel: set to stop its thread; watch_turn_done asks it for
         # the summary of the agent's turn that just ended.
@@ -762,12 +786,26 @@ class JarvisApp(App[None]):
         return text
 
     def tick(self) -> None:
+        self.refresh_voice_loading()
         if not self.busy:
             return
         self.spinner_frame += 1
         hint = self.busy_hint()
         for area in self.query(PromptArea):
             area.query_one(".hint-left", Static).update(hint)
+
+    def refresh_voice_loading(self) -> None:
+        """Bar while the voice warms up, the prompt back once it is ready."""
+        progress = speech.warming()
+        if progress is None and not self.voice_loading:
+            return
+        done = self.voice_loading and progress is None
+        self.voice_loading = progress is not None
+        for area in self.query(PromptArea):
+            area.show_voice_loading(progress)
+        if done:
+            prompt = "#session-prompt" if self.in_session else "#home-prompt"
+            self.query_one(prompt, PromptArea).input.focus()
 
     # -- input ------------------------------------------------------------
 
@@ -841,10 +879,13 @@ class JarvisApp(App[None]):
         elif name == "/voice":
             if arg in ("on", "off"):
                 session.voice = arg == "on"
-            if not session.voice:
-                speech.stop()
+            if session.voice:
+                speech.warm_up()
+            else:
+                speech.unload()
+            engine = speech.tts_command()
             self.notify(f"voix : {'on' if session.voice else 'off'}"
-                        if speech.tts_command() else
+                        f" ({engine})" if engine else
                         "voix : aucune synthese vocale (say, espeak)")
         elif name == "/diff":
             self.show_diff(arg or None)
