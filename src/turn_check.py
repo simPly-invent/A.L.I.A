@@ -26,6 +26,10 @@ ACTION_RE = re.compile(
     r"|refactor\w*|mets? [àa] jour|mettre [àa] jour|fix\w*|rename\w*"
     r"|implement\w*|write|add|create|update|delete|remove|replace"
     r"|change)\b", re.I)
+# "Comment la corriger ?": an action verb asked about, not asked for.
+HOW_TO_RE = re.compile(
+    r"\b(?:comment|how(?: to| do| can| should| would)?)\b[^.!?\n]{0,40}$",
+    re.I)
 FIX_RE = re.compile(r"\b(?:corrig\w*|r[ée]par\w*|fix\w*)\b", re.I)
 TESTS_ASKED_RE = re.compile(
     r"\b(?:[ée]cri[st]\w*|ajout\w*|write|add)\b.{0,40}\btest", re.I)
@@ -62,6 +66,13 @@ TEXT_SUFFIXES = CODE_SUFFIXES | {".txt", ".md", ".json", ".toml", ".cfg",
 # Shell tools whose job read_file does, and better.
 READ_FILE_DOES = re.compile(r"\b(?:pdftotext|unzip|zipinfo)\b")
 STEP_REPORT_FILES = 12
+
+
+def asks_change(request: str) -> bool:
+    """True when the request asks for a change of the project: an action
+    verb that is not part of a "how to" question."""
+    return any(HOW_TO_RE.search(request[:match.start()]) is None
+               for match in ACTION_RE.finditer(request))
 
 
 def is_test_file(path: Path) -> bool:
@@ -169,7 +180,7 @@ class TurnCheck:
         failing output, "" when they pass, None when they cannot run."""
         changes = self.changed()
         found: list[str] = []
-        acting = ACTION_RE.search(request) is not None
+        acting = asks_change(request)
         if acting and not changes:
             found.append(
                 "The request asks for a change, but no file of the project "

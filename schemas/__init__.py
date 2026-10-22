@@ -27,6 +27,7 @@ from .tools.prompts import (
     SYSTEM_PROMPT_CHAT,
     SYSTEM_PROMPT_CHAT_AGENT,
     VERIFIED,
+    VOICE_STYLE,
 )
 from .llm_result import LLMResult
 from .sandbox_config import SandboxConfig
@@ -60,4 +61,5 @@ __all__ = [
     "END_CODE",
     "STOP_SEQUENCES",
     "VERIFIED",
+    "VOICE_STYLE",
 ]

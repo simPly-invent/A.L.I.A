@@ -30,7 +30,7 @@ from schemas.tools.limits import (
     NETWORK_IMPORTS,
     WORKSPACE_MCP_SERVER,
 )
-from src import speech
+from src import journal, speech
 from src.chat_session import ChatSession
 from src.display_func import (
     show_answer,
@@ -46,6 +46,7 @@ except ImportError:
 
 FORK_SAFETY_ENV = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
 VOICE_BAR_WIDTH = 30
+HISTORY_SHOWN = 15
 HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
@@ -55,9 +56,11 @@ HELP = """\
 /allow [commande] liste ou ajoute une commande toujours autorisee
 /disallow commande retire une commande de la liste
 /diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
-/voice [on|off] lit la reponse finale a voix haute, sauf le code
+/voice [on|off] bascule la voix : lit les reponses, sauf le code
 /diff [chemin] ce que jarvis a modifie depuis le lancement
 /undo          annule les modifications de fichiers du dernier tour
+/history [mot] conversations passees, ou celles contenant un mot
+/resume n      reprend la conversation n de /history
 /model [nom]   affiche ou change le modele
 /models        liste les modeles autorises
 /keys          position de la rotation des cles API par provider
@@ -214,16 +217,34 @@ def run_command(session: ChatSession, line: str) -> bool:
             session.diagnostics = arg == "on"
         print(f"diagnostics : {'on' if session.diagnostics else 'off'}")
     elif name == "/voice":
-        if arg in ("on", "off"):
-            session.voice = arg == "on"
+        session.voice = (not session.voice if arg not in ("on", "off")
+                         else arg == "on")
         if session.voice:
             speech.warm_up()
             wait_for_voice()
         else:
-            speech.unload()
+            speech.stop()
         engine = speech.tts_command()
         print(f"voix : {'on' if session.voice else 'off'} ({engine})"
               if engine else "voix : aucune synthese vocale (say, espeak)")
+    elif name == "/history":
+        found = journal.conversations(arg)[:HISTORY_SHOWN]
+        for number, (_, data) in enumerate(found, 1):
+            print(f"{number:2}  {journal.summary(data)}")
+        if not found:
+            print("aucune conversation")
+    elif name == "/resume":
+        found = journal.conversations()[:HISTORY_SHOWN]
+        if (not arg.isdigit() or not 1 <= int(arg) <= len(found)
+                or session.journal is None):
+            show_error("/resume n : n d'une conversation de /history")
+        else:
+            turns = session.journal.resume(found[int(arg) - 1][0])
+            session.restore(turns)
+            for turn in turns:
+                print(f"\n> {turn['question']}")
+                show_answer(turn["answer"])
+            print(f"conversation reprise ({len(turns)} echanges)")
     elif name == "/talk":
         print("/talk : seulement dans l'interface plein ecran (sans --plain)")
     elif name == "/diff":
@@ -334,6 +355,7 @@ def main() -> None:
             max_wall_time_seconds=CHAT_LIMITS["wall_time"],
         )
         session = ChatSession(conf, args.root, use_tools=not args.no_tools)
+        session.journal = journal.Journal(args.root)
         session.confirm_steps = args.confirm
         session.confirm_commands = not args.allow_shell
         session.voice = not args.no_voice

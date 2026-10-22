@@ -58,6 +58,25 @@ ARCHIVE_TEXT_SUFFIXES = frozenset({
     ".c", ".h", ".js", ".ts"})
 ARCHIVE_TEXT_NAMES = frozenset({"METADATA", "README", "LICENSE"})
 MAX_SEARCH_RESULTS = 8
+MAX_HISTORY_LISTED = 20
+# read_image: the vision models tried in turn (one without a key, over its
+# quota or answering nothing is skipped), the image formats, and the size
+# an image is reduced to (longest side, in pixels) to save tokens.
+VISION_MODELS = ("gemma4:31b", "gemini-3.5-flash-lite",
+                 "gemini-3.1-flash-lite", "gemini-3.6-flash",
+                 "nvidia/nemotron-3.5-super-vl-120b-a12b")
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif",
+                  ".tiff"}
+MAX_IMAGE_SIDE = 2048
+MAX_IMAGE_BYTES = 20_000_000
+VISION_TIMEOUT_SECONDS = 60.0
+VISION_PROMPT = (
+    "You describe an image to a coding assistant that cannot see it. First "
+    "copy every visible text exactly, in reading order: code, errors, logs, "
+    "commands, interface labels, numbers (code in fenced blocks). Then "
+    "describe briefly what the text does not say: layout, diagram, chart, "
+    "interface, picture.")
+HISTORY_ID_RE = re.compile(r"[\w.-]+")
 WEB_TIMEOUT_SECONDS = 15.0
 SEARCH_URL = "https://html.duckduckgo.com/html/"
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) jarvis"
@@ -278,6 +297,56 @@ def result_url(href: str) -> str:
     """Real target of a DuckDuckGo result link (``/l/?uddg=<url>``)."""
     target = parse_qs(urlparse(href).query).get("uddg")
     return target[0] if target else href
+
+
+def image_url(path: Path) -> str:
+    """The image as a data URL, reduced to MAX_IMAGE_SIDE, in PNG."""
+    import base64
+    import io
+
+    from PIL import Image
+    with Image.open(path) as opened:
+        opened.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+        image = (opened if opened.mode in ("RGB", "RGBA", "L")
+                 else opened.convert("RGBA"))
+        data = io.BytesIO()
+        image.save(data, "PNG")
+    return "data:image/png;base64," + base64.b64encode(
+        data.getvalue()).decode()
+
+
+def describe_image(image: str, prompt: str) -> str:
+    """What the first vision model able to answer says of `image`."""
+    from llm.registry import spec_for_model
+    failures = []
+    for model in VISION_MODELS:
+        try:
+            spec = spec_for_model(model)
+        except ValueError:
+            continue
+        key = os.environ.get(spec.api_key_env, "").split(",")[0].strip()
+        if not key:
+            continue
+        try:
+            response = httpx.post(
+                spec.api_url, timeout=VISION_TIMEOUT_SECONDS,
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": model, "messages": [{
+                    "role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": image}},
+                    ]}]})
+            response.raise_for_status()
+            text = response.json()["choices"][0]["message"].get("content")
+        except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
+            failures.append(f"{model}: {e}")
+            continue
+        if text and text.strip():
+            return text.strip()
+        failures.append(f"{model}: empty answer")
+    return ("Error: no vision model could read the image"
+            + (f" ({'; '.join(failures)})" if failures else
+               " (no API key for any of VISION_MODELS)"))
 
 
 class MCPServerWorkspace:
@@ -663,8 +732,7 @@ class MCPServerWorkspace:
             for number in range(start, end + 1):
                 line = f"{number:6}\t{lines[number - 1]}"
                 if shown and size + len(line) > self.max_std_length:
-                    # Cut on a line, and say where to go on: a model given
-                    # half a subject otherwise works from that half.
+                    # Cut on a line boundary and say where to continue.
                     shown.append(
                         f"... (truncated: lines {start}-{number - 1} of "
                         f"{len(lines)} shown. Read the rest with read_file("
@@ -694,7 +762,7 @@ class MCPServerWorkspace:
                 existed = path.exists()
                 if (existed and path not in self.read_paths
                         and path not in self.originals):
-                    # A weak model overwrote the subject it never read.
+                    # Never overwrite a file that was not read first.
                     return (f"Error: {filepath} already exists and you "
                             "have not read it: read_file it first, then "
                             "edit_file it (or write_file it whole).")
@@ -890,9 +958,12 @@ class MCPServerWorkspace:
 
         if self.allow_network:
             self.register_web_tools()
+            self.register_image_tool()
 
         if self.allow_run_code:
             self.register_run_code()
+
+        self.register_history_tools()
 
         @self.mcp.tool()
         def run_command(command: str) -> str:
@@ -1294,6 +1365,94 @@ class MCPServerWorkspace:
             if "html" in response.headers.get("content-type", ""):
                 text = html_to_text(text)
             return self._truncate(text) or "(empty page)"
+
+    def register_image_tool(self) -> None:
+        """Register ``read_image``: a vision model reads the image and
+        describes it, for the model of the session that only reads text."""
+
+        @self.mcp.tool()
+        def read_image(filepath: str, question: str = "") -> str:
+            """Read an image of the project (a screenshot, a diagram, a
+            photo of a subject): its text copied exactly, then what it
+            shows.
+
+            Args:
+                filepath: The image's path, relative to the project root
+                    (png, jpg, gif, webp, bmp, tiff).
+                question: What to look for in it, if anything.
+
+            Returns:
+                The text and description of the image, or an error message.
+            """
+            try:
+                target = self._resolve(filepath)
+            except PermissionError as e:
+                return str(e)
+            if not target.is_file():
+                return f"Error: {filepath} not found."
+            if target.suffix.lower() not in IMAGE_SUFFIXES:
+                return (f"Error: {filepath} is not an image "
+                        f"({', '.join(sorted(IMAGE_SUFFIXES))}).")
+            if target.stat().st_size > MAX_IMAGE_BYTES:
+                return f"Error: {filepath} is too large."
+            try:
+                image = image_url(target)
+            except OSError as e:
+                return f"Error: cannot read {filepath} as an image: {e}"
+            prompt = VISION_PROMPT + (
+                f" Then answer: {question}" if question else "")
+            return self._truncate(describe_image(image, prompt))
+
+    def register_history_tools(self) -> None:
+        """Register ``history`` and ``history_read``: the conversations
+        jarvis saved (src/journal.py), read only."""
+        from src.journal import HISTORY_DIR, conversations, load, summary
+
+        @self.mcp.tool()
+        def history(date: str = "", query: str = "") -> str:
+            """List the past conversations with the user, newest first,
+            to come back to one ("what did we say the day before
+            yesterday?").
+
+            Args:
+                date: A day, ``"YYYY-MM-DD"``, worked out from today's date
+                    for "yesterday" or "the day before yesterday"; empty
+                    for any day.
+                query: Words a question or an answer contains; empty for
+                    all.
+
+            Returns:
+                One line per conversation: its id (for history_read), then
+                its start, project, number of exchanges and first question.
+            """
+            found = [(path, data) for path, data in conversations(query)
+                     if data.get("started", "").startswith(date)]
+            return "\n".join(f"{path.stem}  {summary(data)}"
+                             for path, data in found[:MAX_HISTORY_LISTED]
+                             ) or "(no conversation)"
+
+        @self.mcp.tool()
+        def history_read(conversation_id: str) -> str:
+            """Read a past conversation: every question and answer, in
+            order, to go on from where it stopped.
+
+            Args:
+                conversation_id: An id listed by history().
+
+            Returns:
+                The exchanges, truncated when long, or an error message.
+            """
+            path = HISTORY_DIR / f"{conversation_id}.json"
+            if (not HISTORY_ID_RE.fullmatch(conversation_id)
+                    or not path.exists()):
+                return f"Error: no conversation {conversation_id!r}."
+            data = load(path)
+            parts = [(f"Conversation started {data.get('started')} on "
+                      f"{data.get('project')}")]
+            for turn in data.get("turns", []):
+                parts.append(f"[{turn['time']}] user: {turn['question']}\n"
+                             f"jarvis: {turn['answer']}")
+            return self._truncate("\n\n".join(parts))
 
     def _run(self, argv: list[str]) -> str:
         """Run a command in the root under the timeout, fold its output."""

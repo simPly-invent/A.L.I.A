@@ -30,7 +30,15 @@ SHELLS = {"bash", "sh", "zsh"}
 INVENTED_OBSERVATION = re.compile(
     r"^\s*(?:`{3,}\s*)?(?P<obs>Observation:)", re.M)
 TOOL_CALL_MARKERS = ("<tool_call>", "<invoke", "<function", "Action Input:",
-                     "```")
+                     "```", "<py>", "<python>", "<tool_code>")
+# Code wrapped in tags (<py>...</py>), the closing tag optional: stop
+# sequences may cut it. Outside a fence, not <code>: prose quotes it.
+TAGGED_CODE = re.compile(
+    r"<(py|python|python3|code|tool_code)>\s*\n?(.*?)\s*(?:</\1>|$)", re.S)
+TAGGED_CODE_ALONE = re.compile(
+    r"<(py|python|python3|tool_code)>\s*\n?(.*?)\s*(?:</\1>|$)", re.S)
+TAG_NOTE = ("Your code was wrapped in <{tag}> tags: they were removed. "
+            "Write code in a ```py fence, without tags.")
 RAW_ARGUMENTS = re.compile(
     r'"arguments"\s*:\s*(.*?)\s*\}?\s*(?:</tool_call>|$)', re.S)
 
@@ -268,7 +276,12 @@ def extract_python_block(text: str) -> ExtractedCode | None:
     if python:
         block = python[-1]
         notes = repair_notes(block, len(python))
-        return ExtractedCode(code=block.code.strip("\n"), format="python",
+        code = block.code.strip("\n")
+        tagged = TAGGED_CODE.fullmatch(code.strip())
+        if tagged is not None:
+            code = tagged.group(2)
+            notes.append(TAG_NOTE.format(tag=tagged.group(1)))
+        return ExtractedCode(code=code, format="python",
                              note=" ".join(notes) or None)
 
     for lang, code, *_ in reversed(blocks):
@@ -388,6 +401,16 @@ def extract_react_call(text: str) -> ExtractedCode | None:
                               "converted to a Python call.")
 
 
+def extract_tagged_code(text: str) -> ExtractedCode | None:
+    """Python between code tags (<py>...</py>), outside any fence."""
+    found = list(TAGGED_CODE_ALONE.finditer(text))
+    if not found or not is_valid_python(found[-1].group(2)):
+        return None
+    tag, code = found[-1].groups()
+    return ExtractedCode(code=code.strip("\n"), format="python",
+                         note=TAG_NOTE.format(tag=tag))
+
+
 def extract_unfenced_code(text: str) -> ExtractedCode | None:
     """Python written after a bare `Code:` line, if it parses."""
     lines = text.splitlines(keepends=True)
@@ -413,7 +436,7 @@ def extract_code(text: str) -> ExtractedCode | None:
         text = text[:invented.start("obs")]
     for extractor in (extract_python_block, extract_xml_call,
                       extract_hermes_call, extract_react_call,
-                      extract_unfenced_code):
+                      extract_tagged_code, extract_unfenced_code):
         extracted = extractor(text)
         if extracted is not None:
             return extracted

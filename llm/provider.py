@@ -136,8 +136,7 @@ class OpenAICompatibleProvider(LLMProvider):
         self.api_key_env = api_key_env
         self.extra_payload = extra_payload or {}
         self.timeout = timeout
-        # Set by the agent loop to get the text while it is generated:
-        # None first (a new attempt starts), then each piece of text.
+        # Streaming callback: None at each attempt, then the text pieces.
         self.on_delta: Callable[[str | None], None] | None = None
 
     def complete(

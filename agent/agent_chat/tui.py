@@ -1,9 +1,10 @@
-"""Full-screen interface of jarvis, modelled on the opencode TUI.
+"""Full-screen interface of jarvis: a holographic HUD, cyan on night blue.
 
-A home screen (logo + prompt) turns into a session view on the first
-message: header with the session title and tokens, the conversation, the
-prompt box with the agent / model / provider line, and a footer with the
-project path. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
+A home screen (the arc reactor, the name, the prompt) turns into a session
+view on the first message: a frame titled J.A.R.V.I.S with its live state
+(online, thinking, speaking, listening), the session title and tokens, the
+conversation, the prompt box, and a footer with the project, the provider
+and the voice. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
 opens the command palette, `/` completes commands, Esc twice interrupts.
 The agent turn runs in a worker thread; `display_func` events reach the UI
 through `set_listener`. `/watch` (or Ctrl+W) opens the Mentor panel on the
@@ -27,6 +28,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.theme import Theme
@@ -45,7 +47,7 @@ from schemas.tools.limits import (
     WATCH_QUIET_SECONDS,
     WATCH_RETRY_SECONDS,
 )
-from src import listen, speech
+from src import journal, listen, speech
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, set_listener
@@ -53,29 +55,27 @@ from src.watcher import RepoWatcher, review
 
 VERSION = "0.1.0"
 
-BACKGROUND = "#0a0a0a"
-PANEL = "#141414"
-ELEMENT = "#1e1e1e"
-TEXT = "#eeeeee"
-MUTED = "#808080"
-SUBTLE = "#3c3c3c"
-BORDER = "#484848"
-PRIMARY = "#fab283"
-SECONDARY = "#5c9cf5"
-ACCENT = "#9d7cd8"
-ERROR = "#e06c75"
-WARNING = "#f5a742"
-SUCCESS = "#7fd88f"
-INFO = "#56b6c2"
+# Holographic HUD: cyan light on a night blue, amber for contrast.
+BACKGROUND = "#07111c"
+PANEL = "#0b1a2a"
+ELEMENT = "#10243a"
+TEXT = "#d8f3ff"
+MUTED = "#5f8aa6"
+SUBTLE = "#1c3550"
+BORDER = "#1f4a6b"
+PRIMARY = "#4fd1ff"
+SECONDARY = "#38bdf8"
+ACCENT = "#ffb547"
+ERROR = "#ff5d73"
+WARNING = "#ffb547"
+SUCCESS = "#5df2c6"
+INFO = "#7fe7ff"
 
-AGENTS = {True: ("Build", SECONDARY), False: ("Chat", ACCENT)}
+AGENTS = {True: ("Build", PRIMARY), False: ("Chat", ACCENT)}
 
-LOGO_JAR = ["  ▀█ █▀▀█ █▀▀█ ",
-            "█░ █ █▀▀█ █▄▄▀ ",
-            "▀▀▀▀ ▀  ▀ ▀ ▀▀ "]
-LOGO_VIS = ["█  █ ▀█▀ █▀▀▀",
-            "█░░█  █  ▀▀▀█",
-            " ▀▀  ▀▀▀ ▀▀▀▀"]
+# The arc reactor: rays around a core, three lines.
+REACTOR = (" ╲ │ ╱ ", "──", " ◉ ", "──", " ╱ │ ╲ ")
+NAME = "J · A · R · V · I · S"
 
 COMMANDS = [
     ("/new", "nouvelle session"),
@@ -87,13 +87,15 @@ COMMANDS = [
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
-    ("/voice", "lit la reponse finale a voix haute, sauf le code (on|off)"),
+    ("/voice", "voix on/off : lit les réponses à voix haute, sauf le code"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
     ("/diff", "ce que jarvis a modifie depuis le lancement"),
     ("/watch", "mentor : commente tes modifications en direct (on|off)"),
-    ("/talk", "conversation au micro : jarvis repond quand tu te tais (on|off)"),
+    ("/talk", "conversation au micro, reponse quand tu te tais (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
+    ("/history", "conversations passees, ou celles contenant un mot"),
+    ("/resume", "reprend la conversation n de /history"),
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
     ("/bench", "rate limits par modele et modeles encore valides"),
@@ -129,18 +131,21 @@ WATCH_SHOWN_FILES = 4
 ERROR_PREFIXES = ("[provider error", "[turn stopped", "[turn interrupted")
 SPINNER_WIDTH = 8
 VOICE_BAR_WIDTH = 40
-# /talk panel: label and color of each state of the microphone, and its
-# level meter (TALK_FULL_LEVEL fills it).
+# /talk panel: label and color per microphone state, level meter scale.
 TALK_STATES = {
-    "loading": ("chargement de l'ecoute", MUTED),
-    "listening": ("j'ecoute", SUCCESS),
+    "loading": ("chargement de l'écoute", MUTED),
+    "opening": ("micro en préparation, attends", WARNING),
+    "listening": ("j'écoute", SUCCESS),
     "hearing": ("je t'entends", WARNING),
     "transcribing": ("transcription", PRIMARY),
-    "paused": ("jarvis repond", MUTED),
+    "paused": ("jarvis répond", MUTED),
+    "interruptible": ("jarvis parle, parle pour l'interrompre", ACCENT),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
-# Said when /talk starts (the microphone waits for the end of it).
+REVEAL_MIN_SECONDS = 0.05
+HISTORY_SHOWN = 15
+# Spoken when /talk starts.
 TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
 TALK_FULL_LEVEL = 0.15
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
@@ -148,7 +153,7 @@ THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
     "Brewing", "Mijotage", "Cogitating", "Tinkering", "Deliberating",
     "Fucking", "Linting", "Fisting", "J'aime mon createur", "Noapascaling",
-    "Fmaudhuing", "Tgascing", "Me fait pas confiance vraiment" 
+    "Fmaudhuing", "Tgascing", "Me fait pas confiance vraiment"
 ]
 WORD_SECONDS = 3.0
 INTERRUPT_WINDOW_SECONDS = 3.0
@@ -164,17 +169,35 @@ def blend(color: str, amount: float, base: str = BACKGROUND) -> str:
     return "#" + "".join(f"{value:02x}" for value in mixed)
 
 
+def reactor(frame: int, color: str, active: bool) -> list[Text]:
+    """The arc reactor's three lines: its rays pulse while `active`."""
+    pulse = (frame % 16) / 8
+    glow = 0.45 + 0.55 * (2 - pulse if pulse > 1 else pulse) if active else 0.4
+    ray, core = blend(color, glow), color if active else blend(color, 0.7)
+    top, left, middle, right, bottom = REACTOR
+    lines = [Text(top, style=ray), Text(), Text(bottom, style=ray)]
+    lines[1].append(left, style=ray)
+    lines[1].append(middle, style=f"bold {core}")
+    lines[1].append(right, style=ray)
+    return lines
+
+
 def logo() -> Text:
-    """The jarvis logo: `jar` muted, `vis` bright, shading dimmed."""
+    """The home screen's logo: the reactor, the name, a status line."""
     text = Text(justify="center")
-    for jar, vis in zip(LOGO_JAR, LOGO_VIS):
-        for part, color in ((jar, MUTED), (vis, TEXT)):
-            for char in part:
-                text.append(char, style=SUBTLE if char == "░" else
-                            f"bold {color}")
+    for line in reactor(0, PRIMARY, active=True):
+        text.append_text(line)
         text.append("\n")
-    text.rstrip()
+    text.append(f"\n{NAME}\n", style=f"bold {PRIMARY}")
+    text.append("─── assistant personnel · en ligne ───", style=MUTED)
     return text
+
+
+def user_line(text: str, color: str = PRIMARY) -> Static:
+    """The user's message: a chevron in the agent's color, then the text."""
+    line = Text("› ", style=f"bold {color}")
+    line.append(text, style=TEXT)
+    return Static(line, classes="user")
 
 
 def keys_hint(*pairs: tuple[str, str]) -> Text:
@@ -202,6 +225,14 @@ def tool_icon(name: str) -> str:
     return "⚙"
 
 
+def voice_name(enabled: bool) -> str:
+    """The voice reading the answers, for the footer."""
+    engine = speech.tts_command() if enabled else None
+    if engine is None:
+        return "off"
+    return {"xtts": speech.XTTS_VOICE, "piper": "Pierre"}.get(engine, engine)
+
+
 def project_location(root: Path) -> str:
     """`~/path:branch`, like the opencode footer."""
     home = str(Path.home())
@@ -216,6 +247,14 @@ def project_location(root: Path) -> str:
     except (OSError, subprocess.SubprocessError):
         branch = ""
     return f"{path}:{branch}" if branch else path
+
+
+def new_reveal() -> dict[str, Any]:
+    """No spoken answer being written: its widget, its full text and meta
+    line once the turn ended, how much is shown, and the stretch being
+    written (from, to, since, seconds)."""
+    return {"widget": None, "answer": None, "meta": None, "shown": 0,
+            "from": 0, "to": 0, "since": 0.0, "seconds": 1.0}
 
 
 def interrupt_thread(thread_id: int) -> None:
@@ -347,7 +386,6 @@ class PromptArea(Vertical):
         app: JarvisApp = self.app  # type: ignore[assignment]
         session = app.session
         name, color = AGENTS[session.use_tools]
-        self.query_one(".box").styles.border_left = ("outer", color)
         line = Text()
         line.append(name, style=f"bold {color}")
         if session.confirm_steps:
@@ -570,12 +608,15 @@ class JarvisApp(App[None]):
     #watch-notes .note {{ background: {PANEL}; margin: 0 0 1 0; padding: 0; }}
     #watch-notes MarkdownFence {{ background: {ELEMENT}; }}
     #home {{ height: 1fr; align: center middle; }}
-    #logo {{ width: auto; height: 3; margin-bottom: 2; }}
+    #logo {{ width: auto; height: 6; margin-bottom: 2; }}
     #home PromptArea {{ width: 76; max-width: 100%; height: auto; }}
     #tip {{ width: 76; max-width: 100%; margin-top: 1; padding: 0 2; }}
-    #session {{ height: 1fr; display: none; }}
-    #header {{ height: 1; margin: 1 2 0 2; padding: 0 2; background: {PANEL};
-              border-left: outer {BORDER}; height: 3; padding: 1 2; }}
+    #session {{ height: 1fr; display: none; margin: 1 1 0 1;
+               border: round {BORDER}; border-title-color: {PRIMARY};
+               border-title-style: bold; border-subtitle-color: {MUTED};
+               border-subtitle-align: right; }}
+    #header {{ height: 1; margin: 0 1; padding: 0 1;
+              border-bottom: solid {SUBTLE}; height: 2; }}
     #title {{ width: 1fr; }}
     #stats {{ width: auto; }}
     #messages {{ height: 1fr; padding: 1 2 0 2; scrollbar-size: 1 1;
@@ -585,27 +626,30 @@ class JarvisApp(App[None]):
     #session PromptArea {{ height: auto; margin: 0 2; }}
     PromptArea #complete {{ height: auto; max-height: 10; background: {PANEL};
                             border: none; padding: 0 1; margin-bottom: 0; }}
-    PromptArea .box {{ height: auto; background: {PANEL}; padding: 1 2; }}
+    PromptArea .box {{ height: auto; background: {PANEL}; padding: 0 1;
+                       border: round {BORDER}; }}
+    PromptArea .box:focus-within {{ border: round {PRIMARY}; }}
     PromptArea PromptInput {{ height: auto; max-height: 10;
                               background: {PANEL}; border: none; padding: 0; }}
     PromptArea PromptInput:focus {{ border: none; }}
     PromptArea PromptInput .text-area--placeholder {{ color: {MUTED}; }}
     PromptArea PromptInput .text-area--cursor-line {{ background: {PANEL}; }}
     PromptArea .agentline {{ height: 1; margin-top: 1; }}
-    PromptArea .listening {{ height: auto; background: {PANEL}; padding: 1 2;
-                             display: none; border-left: outer {SUCCESS}; }}
-    PromptArea .voiceload {{ height: auto; background: {PANEL}; padding: 1 2;
-                             display: none; border-left: outer {PRIMARY}; }}
+    PromptArea .listening {{ height: auto; background: {PANEL}; padding: 0 1;
+                             display: none; border: round {PRIMARY}; }}
+    PromptArea .voiceload {{ height: auto; background: {PANEL}; padding: 0 1;
+                             display: none; border: round {BORDER}; }}
     PromptArea .hints {{ height: 1; margin-top: 1; }}
     PromptArea .hint-left {{ width: 1fr; }}
     PromptArea .hint-right {{ width: auto; }}
     #footer {{ height: 1; padding: 0 2; margin-top: 1; }}
     #location {{ width: 1fr; color: {MUTED}; }}
     #status {{ width: auto; }}
-    .user {{ background: {PANEL}; padding: 1 2; margin-bottom: 1; }}
-    .assistant {{ background: {BACKGROUND}; padding: 0 3; margin: 0; }}
+    .user {{ padding: 0 1; margin: 1 0; }}
+    .assistant {{ background: {BACKGROUND}; padding: 0 2; margin: 0 0 0 1;
+                 border-left: tall {BORDER}; }}
     .assistant MarkdownFence {{ background: {PANEL}; }}
-    .meta {{ padding: 0 3; margin-bottom: 1; }}
+    .meta {{ padding: 0 2; margin: 0 0 1 1; }}
     .tool {{ padding: 0 3; }}
     .block {{ background: {PANEL}; padding: 1 2; margin: 0 3 1 3; }}
     .notice {{ background: {PANEL}; padding: 0 2; margin: 0 3 1 3;
@@ -655,12 +699,19 @@ class JarvisApp(App[None]):
         self.spinner_frame = 0
         self.word_offset = 0
         self.title_set = False
-        # Shown in place of the prompt box: the voice warm-up bar, or the
-        # /talk panel while the microphone listens (talk, the transcript of
-        # the message being said in talk_text).
+        self.location = project_location(session.root)
+        # Overlays replacing the prompt: voice warm-up bar, /talk panel.
         self.overlay = False
         self.talk: listen.Listener | None = None
         self.talk_text = ""
+        # The conversations /history listed last, for /resume.
+        self.listed: list[Path] = []
+        # A spoken answer being written as it is read (tick_reveal).
+        self.turn_spoken = False
+        self.reveal = new_reveal()
+        # Interrupting by speaking: allowed with headphones, and used.
+        self.can_barge = False
+        self.barged = False
         self.main_thread = threading.get_ident()
         # Mentor panel: set to stop its thread; watch_turn_done asks it for
         # the summary of the agent's turn that just ended.
@@ -697,7 +748,7 @@ class JarvisApp(App[None]):
                     yield PromptArea(id="session-prompt")
             yield WatchPanel(id="watch")
         with Horizontal(id="footer"):
-            yield Static(project_location(self.session.root), id="location")
+            yield Static(id="location")
             yield Static(id="status")
 
     def on_mount(self) -> None:
@@ -760,15 +811,38 @@ class JarvisApp(App[None]):
         session = self.session
         tokens = session.session_in + session.session_out
         stats = Text()
-        stats.append(f"{tokens:,}", style=TEXT)
-        stats.append(f"  ~{session.history_tokens():,} hist", style=MUTED)
-        stats.append("  ($0.00)", style=MUTED)
+        stats.append(f"{tokens:,} tokens", style=TEXT)
+        stats.append(f"  ~{session.history_tokens():,} en mémoire",
+                     style=MUTED)
         self.query_one("#stats", Static).update(stats)
+        location = Text(self.location, style=MUTED)
+        provider = provider_name(session.conf.model_name)
+        if provider:
+            location.append(f" · {provider}", style=MUTED)
+        location.append(" · voix ▸ ", style=MUTED)
+        location.append(voice_name(session.voice), style=PRIMARY)
+        self.query_one("#location", Static).update(location)
         status = Text()
-        status.append("⊙ ", style=SUCCESS)
-        status.append("1 MCP", style=TEXT)
-        status.append(f"   {VERSION}", style=MUTED)
+        status.append("◉ ", style=SUCCESS)
+        status.append("MCP", style=TEXT)
+        status.append(f"  v{VERSION}", style=MUTED)
         self.query_one("#status", Static).update(status)
+
+    def refresh_frame(self) -> None:
+        """The frame's title, and its live state on the right (not while
+        a dialog covers the screen)."""
+        frames = self.query("#session")
+        if not frames:
+            return
+        frame = frames.first()
+        frame.border_title = "J.A.R.V.I.S"
+        talk = self.talk
+        state = ("◉ parle" if speech.speaking() else
+                 "◉ réfléchit" if self.busy else
+                 "◉ écoute" if talk is not None and not talk.paused else
+                 "◉ en ligne")
+        if frame.border_subtitle != state:
+            frame.border_subtitle = state
 
     def set_title(self, text: str) -> None:
         if self.title_set:
@@ -778,7 +852,7 @@ class JarvisApp(App[None]):
         if len(first) > 60:
             first = first[:57] + "..."
         title = Text()
-        title.append("# ", style=f"bold {MUTED}")
+        title.append("▸ ", style=f"bold {PRIMARY}")
         title.append(first, style=f"bold {TEXT}")
         self.query_one("#title", Static).update(title)
 
@@ -813,14 +887,19 @@ class JarvisApp(App[None]):
         for cell in range(SPINNER_WIDTH):
             distance = (head - cell) if forward else (cell - head)
             if 0 <= distance < 4:
-                text.append("■", style=blend(color, 1 - distance * 0.25))
+                text.append("▰", style=blend(color, 1 - distance * 0.25))
             else:
-                text.append("⬝", style=SUBTLE)
+                text.append("▱", style=SUBTLE)
         return text
 
     def tick(self) -> None:
         self.spinner_frame += 1
-        self.refresh_overlay()
+        try:
+            self.refresh_overlay()
+            self.tick_reveal()
+            self.refresh_frame()
+        except NoMatches:  # the timer fired while the app is closing
+            return
         if not self.busy:
             return
         hint = self.busy_hint()
@@ -834,8 +913,10 @@ class JarvisApp(App[None]):
         progress = speech.warming()
         talk = self.talk
         if talk is not None:
-            talk.paused = (self.busy or speech.speaking()
-                           or progress is not None)
+            speaking = speech.speaking()
+            talk.barge_in = speaking and self.can_barge
+            talk.paused = (progress is not None or (speaking or self.busy)
+                           and not talk.barge_in)
             if talk.state == "error":
                 self.notify(f"micro : {talk.error}", severity="error")
                 self.set_talk(False)
@@ -852,25 +933,35 @@ class JarvisApp(App[None]):
             self.query_one(prompt, PromptArea).input.focus()
 
     def talk_view(self, talk: listen.Listener) -> Text:
-        """The /talk panel: state, microphone level, transcript, keys."""
+        """The /talk panel: the reactor beside the state and the
+        microphone level, then the transcript and the keys."""
         state = "paused" if talk.paused else talk.state
         label, color = TALK_STATES[state]
-        view = Text()
-        blink = self.spinner_frame // 6 % 2 == 0 or state != "hearing"
-        view.append("● " if blink else "  ", style=color)
-        view.append(label, style=f"bold {color}")
+        if speech.speaking():
+            color = ACCENT
         filled = min(TALK_LEVEL_WIDTH, round(talk.level / TALK_FULL_LEVEL
                                              * TALK_LEVEL_WIDTH))
-        view.append("   ")
-        view.append("▮" * filled, style=color)
-        view.append("▯" * (TALK_LEVEL_WIDTH - filled), style=SUBTLE)
+        level = Text("▰" * filled, style=color)
+        level.append("▱" * (TALK_LEVEL_WIDTH - filled), style=SUBTLE)
+        if talk.mic:
+            level.append(f"   {talk.mic}", style=MUTED)
+        beside = [Text(label, style=f"bold {color}"), level, Text()]
+        view = Text()
+        active = state != "paused" or speech.speaking()
+        for ray, text in zip(reactor(self.spinner_frame, color, active),
+                             beside):
+            view.append_text(ray)
+            view.append("   ")
+            view.append_text(text)
+            view.append("\n")
+        view.append("\n")
         if self.talk_text:
-            view.append(f"\n\n{self.talk_text}", style=TEXT)
+            view.append(self.talk_text, style=TEXT)
         else:
-            view.append("\n\nparle, jarvis repond quand tu te tais",
+            view.append("parle, jarvis répond quand tu te tais",
                         style=MUTED)
         view.append("\n\n")
-        view.append_text(keys_hint(("ctrl+t", "quitter l'ecoute"),
+        view.append_text(keys_hint(("ctrl+t", "quitter l'écoute"),
                                    ("ctrl+p", "commands")))
         return view
 
@@ -881,6 +972,8 @@ class JarvisApp(App[None]):
             self.talk = listen.Listener(
                 lambda text, finished: self.call_from_thread(
                     self.heard, text, finished))
+            self.talk.on_barge = lambda: self.call_from_thread(self.barge)
+            self.can_barge = listen.headphones()
             self.talk.start()
             if self.session.voice:
                 speech.speak(TALK_GREETING)
@@ -888,6 +981,17 @@ class JarvisApp(App[None]):
             self.talk.stop()
             self.talk = None
         self.refresh_overlay()
+
+    def barge(self) -> None:
+        """The user speaks over jarvis: he stops reading and, if he was
+        still writing, his turn ends; what he said stays shown."""
+        if not speech.speaking():
+            return
+        speech.stop()
+        if self.busy and self.turn_thread is not None:
+            self.barged = True
+            interrupt_thread(self.turn_thread)
+        self.end_reveal(cut=True)
 
     def heard(self, text: str, finished: bool) -> None:
         """The message said so far in /talk, transcribed again after each
@@ -901,8 +1005,8 @@ class JarvisApp(App[None]):
             message = message if send else text
             self.talk_text = ""
             self.talk.clear()
-            if message:
-                self.start_turn(message)
+            if message and not listen.FILLER.fullmatch(message):
+                self.start_turn(message, spoken=True)
 
     # -- input ------------------------------------------------------------
 
@@ -933,8 +1037,8 @@ class JarvisApp(App[None]):
         if name == "/talk":
             on = self.talk is None if arg not in ("on", "off") else arg == "on"
             self.set_talk(on)
-            self.notify("ecoute : on, jarvis repond quand tu te tais" if on
-                        else "ecoute : off")
+            self.notify("écoute : on, jarvis répond quand tu te tais" if on
+                        else "écoute : off")
             return
         if self.busy:
             self.notify("attends la fin du tour (esc pour interrompre)",
@@ -980,12 +1084,12 @@ class JarvisApp(App[None]):
             self.notify(f"diagnostics : "
                         f"{'on' if session.diagnostics else 'off'}")
         elif name == "/voice":
-            if arg in ("on", "off"):
-                session.voice = arg == "on"
+            session.voice = (not session.voice if arg not in ("on", "off")
+                             else arg == "on")
             if session.voice:
                 speech.warm_up()
             else:
-                speech.unload()
+                speech.stop()
             engine = speech.tts_command()
             self.notify(f"voix : {'on' if session.voice else 'off'}"
                         f" ({engine})" if engine else
@@ -1024,6 +1128,10 @@ class JarvisApp(App[None]):
                 f"session {session.session_in:,} "
                 f"in / {session.session_out:,} out  historique "
                 f"~{session.history_tokens():,} tokens", style=MUTED))
+        elif name == "/history":
+            self.show_history(arg)
+        elif name == "/resume":
+            self.resume(arg)
         elif name == "/new":
             session.clear()
             session.session_in = session.session_out = 0
@@ -1112,16 +1220,54 @@ class JarvisApp(App[None]):
         else:
             self.messages.scroll_page_down()
 
+    # -- history ----------------------------------------------------------
+
+    def show_history(self, query: str) -> None:
+        found = journal.conversations(query)[:HISTORY_SHOWN]
+        self.listed = [path for path, _ in found]
+        if not found:
+            self.system(Text("aucune conversation" + (
+                f" contenant « {query} »" if query else ""), style=MUTED))
+            return
+        text = Text()
+        for number, (_, data) in enumerate(found, 1):
+            text.append(f"{number:2}  ", style=f"bold {PRIMARY}")
+            text.append(journal.summary(data) + "\n", style=TEXT)
+        text.append("/resume <n> pour en reprendre une", style=MUTED)
+        self.system(text)
+
+    def resume(self, arg: str) -> None:
+        listed = self.listed or [path for path, _ in
+                                 journal.conversations()[:HISTORY_SHOWN]]
+        if not arg.isdigit() or not 1 <= int(arg) <= len(listed):
+            self.notify("/resume <n> : n d'une conversation de /history",
+                        severity="warning")
+            return
+        session = self.session
+        if session.journal is None:
+            return
+        turns = session.journal.resume(listed[int(arg) - 1])
+        session.restore(turns)
+        self.close_session()
+        for turn in turns:
+            self.set_title(turn["question"])
+            self.add(user_line(turn["question"]),
+                     Markdown(turn["answer"], classes="assistant"))
+        self.system(Text(f"conversation reprise ({len(turns)} echanges), "
+                         "la suite s'y ajoute", style=MUTED))
+        self.refresh_status()
+
     # -- agent turn -------------------------------------------------------
 
-    def start_turn(self, text: str) -> None:
+    def start_turn(self, text: str, spoken: bool = False) -> None:
         speech.stop()
+        self.end_reveal()
+        self.turn_spoken = spoken
+        self.voice.on_progress = self.progress if spoken else None
         self.open_session()
         self.set_title(text)
         self.turn_agent = AGENTS[self.session.use_tools]
-        user = Static(Text(text, style=TEXT), classes="user")
-        user.styles.border_left = ("outer", self.turn_agent[1])
-        self.add(user)
+        self.add(user_line(text, self.turn_agent[1]))
         self.busy = True
         self.turn_started = time.monotonic()
         self.word_offset = random.randrange(len(THINKING_WORDS))
@@ -1132,7 +1278,7 @@ class JarvisApp(App[None]):
     def run_turn(self, text: str) -> None:
         self.turn_thread = threading.get_ident()
         try:
-            answer = self.session.turn(text)
+            answer = self.session.turn(text, spoken=self.turn_spoken)
         except BaseException as error:  # noqa: BLE001
             answer = ("[turn interrupted]"
                       if isinstance(error, KeyboardInterrupt)
@@ -1146,18 +1292,88 @@ class JarvisApp(App[None]):
         self.watch_turn_done = True
         elapsed = time.monotonic() - self.turn_started
         failed = answer.startswith(ERROR_PREFIXES)
+        if self.barged:  # cut off by the user, already shown
+            self.barged = False
+            self.voice.done(answer, failed=True)
+            self.refresh_status()
+            return
+        name, color = self.turn_agent
+        meta = Text()
+        meta.append("◈ ", style=color)
+        meta.append(name, style=TEXT)
+        meta.append(f" · {elapsed:.1f}s", style=MUTED)
+        revealing = (self.turn_spoken and not failed
+                     and self.session.voice and speech.tts_command())
         if failed:
             self.error(hide_models(answer.strip("[]")))
+        elif revealing:
+            self.reveal["answer"], self.reveal["meta"] = answer, meta
         else:
             self.add(Markdown(answer, classes="assistant"))
         self.voice.done(answer, failed)
-        name, color = self.turn_agent
-        meta = Text()
-        meta.append("▣ ", style=color)
-        meta.append(name, style=TEXT)
-        meta.append(f" · {elapsed:.1f}s", style=MUTED)
-        self.add(Static(meta, classes="meta"))
+        if not revealing:
+            self.add(Static(meta, classes="meta"))
         self.refresh_status()
+
+    # -- spoken answer, written as it is read -----------------------------
+
+    def progress(self, read_to: int, seconds: float) -> None:
+        """From the speech thread: the answer is read up to `read_to` in
+        `seconds`."""
+        self.call_from_thread(self.reveal_to, read_to, seconds)
+
+    def reveal_to(self, read_to: int, seconds: float) -> None:
+        reveal = self.reveal
+        if reveal["widget"] is None:
+            widget = Static(classes="assistant spoken")
+            reveal["widget"] = widget
+            self.add(widget)
+        reveal["from"] = reveal["shown"]
+        reveal["to"], reveal["since"] = read_to, time.monotonic()
+        reveal["seconds"] = max(seconds, REVEAL_MIN_SECONDS)
+
+    def tick_reveal(self) -> None:
+        """Write the spoken answer word by word, as far as the voice is;
+        once it is done, show the answer in full, formatted."""
+        reveal = self.reveal
+        if reveal["answer"] is not None and not speech.speaking():
+            self.end_reveal()
+            return
+        widget = reveal["widget"]
+        if widget is None:
+            return
+        text = (self.voice.stream.raw if self.voice.stream is not None
+                else reveal["answer"] or "")
+        done = min((time.monotonic() - reveal["since"])
+                   / reveal["seconds"], 1.0)
+        target = round(reveal["from"]
+                       + (reveal["to"] - reveal["from"]) * done)
+        space = text.find(" ", target)
+        shown = max(reveal["shown"], target if done == 1.0 or space < 0
+                    else min(space, reveal["to"]))
+        if shown != reveal["shown"]:
+            reveal["shown"] = shown
+            written = Text(text[:shown], style=TEXT)
+            written.append(" ▍", style=PRIMARY)
+            widget.update(written)
+            self.messages.scroll_end(animate=False)
+
+    def end_reveal(self, cut: bool = False) -> None:
+        """The answer in full, formatted, in place of its spoken writing;
+        `cut` when the user interrupted: as far as it was written."""
+        reveal = self.reveal
+        answer, meta = reveal["answer"], reveal["meta"]
+        if cut and answer is None and self.voice.stream is not None:
+            answer = self.voice.stream.raw[:reveal["shown"]].rstrip() + " …"
+        if reveal["widget"] is not None:
+            reveal["widget"].remove()
+        if answer is not None:
+            self.add(Markdown(answer, classes="assistant"))
+        if cut:
+            meta = Text("◦ interrompu", style=MUTED)
+        if meta is not None:
+            self.add(Static(meta, classes="meta"))
+        self.reveal = new_reveal()
 
     def approve_step(self, code: str) -> str | None:
         """Called from the turn thread: wait for the user's decision.
@@ -1289,7 +1505,7 @@ class JarvisApp(App[None]):
         """Run the mentor; an unexpected error stops it, never jarvis."""
         try:
             self.mentor(stop)
-        except Exception as error:  # noqa: BLE001  (shown in the panel)
+        except Exception as error:  # noqa: BLE001
             self.call_from_thread(
                 self.watch_panel.set_status,
                 hide_models(f"arrete : {type(error).__name__}: {error}"),
@@ -1406,7 +1622,7 @@ class JarvisApp(App[None]):
                 return review(make_llm(model, url), root, diff,
                               self.watch_notes, files, by_agent=by_agent,
                               final=final)
-            except Exception as error:  # noqa: BLE001  (shown, then retried)
+            except Exception as error:  # noqa: BLE001
                 self.watch_down[model] = (time.monotonic()
                                           + WATCH_RETRY_SECONDS)
                 code = (error.response.status_code
