@@ -40,6 +40,10 @@ class ModelsConfig(BaseModel):
     api_urls: dict[str, str]
     models: dict[str, tuple[str, ...]]
     extra_payload: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    rate_limits: dict[str, dict[str, int]] = Field(
+        default_factory=dict,
+        description="per-minute limits of a provider or of one model "
+                    "(model wins); unlisted ones are learned from 429s")
 
     @model_validator(mode="after")
     def check_providers_match(self) -> ModelsConfig:
@@ -55,6 +59,17 @@ class ModelsConfig(BaseModel):
             raise ValueError(
                 f"{MODELS_FILE.name}: extra_payload for unknown provider(s) "
                 f"{sorted(unknown)}")
+        unknown = (set(self.rate_limits) - set(self.api_urls)
+                   - set(self.model_names))
+        if unknown:
+            raise ValueError(
+                f"{MODELS_FILE.name}: rate_limits for unknown provider(s) or "
+                f"model(s) {sorted(unknown)}")
+        kinds = {kind for limits in self.rate_limits.values()
+                 for kind in limits} - {"rpm", "tpm"}
+        if kinds:
+            raise ValueError(f"{MODELS_FILE.name}: rate_limits accepts rpm "
+                             f"and tpm, not {sorted(kinds)}")
         empty = [name for name, models in self.models.items() if not models]
         if empty:
             raise ValueError(f"{MODELS_FILE.name}: no model listed for "
@@ -65,6 +80,20 @@ class ModelsConfig(BaseModel):
             raise ValueError(f"{MODELS_FILE.name}: model served by two "
                              f"providers: {sorted(set(duplicates))}")
         return self
+
+    @property
+    def model_limits(self) -> dict[str, dict[str, int]]:
+        """Per-minute limits of every model: its provider's, then its own.
+        """
+        limits: dict[str, dict[str, int]] = {}
+        for provider, models in self.models.items():
+            for model in models:
+                merged: dict[str, int] = {
+                    **self.rate_limits.get(provider, {}),
+                    **self.rate_limits.get(model, {})}
+                if merged:
+                    limits[model] = merged
+        return limits
 
     @property
     def model_names(self) -> list[str]:
@@ -107,3 +136,4 @@ def load_models_config(path: Path = MODELS_FILE) -> ModelsConfig:
 MODELS_CONFIG = load_models_config()
 PROVIDERS: tuple[ProviderConfig, ...] = MODELS_CONFIG.providers
 AUTHORIZED_LLM: list[str] = MODELS_CONFIG.model_names
+MODEL_RATE_LIMITS: dict[str, dict[str, int]] = MODELS_CONFIG.model_limits

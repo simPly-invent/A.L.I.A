@@ -1,4 +1,4 @@
-"""Helpers shared by the freecode CLI."""
+"""Helpers shared by the alia CLI."""
 
 from __future__ import annotations
 
@@ -50,6 +50,8 @@ def run_cli(main: Callable[[], None]) -> None:
     """Run a CLI entry point and exit with status 1 on any error."""
     try:
         main()
-    except (KeyboardInterrupt, Exception) as error:
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as error:
         show_error(f"error: {error}")
         sys.exit(1)

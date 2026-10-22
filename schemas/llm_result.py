@@ -10,3 +10,5 @@ class LLMResult(BaseModel):
     latency_ms: float
     model_name: str = ""
     api_url: str = ""
+    # x-ratelimit-* headers: {"tokens-minute": (remaining, reset seconds)}
+    rate_limits: dict[str, tuple[int, float | None]] = {}

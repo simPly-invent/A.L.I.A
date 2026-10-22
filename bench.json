@@ -1,0 +1,1309 @@
+{
+  "generated_at": "2026-10-20T13:14:29+00:00",
+  "method": {
+    "drain": "each (key, model) slot sends 1-token requests in parallel; per-minute 429 = wait, daily 429 = slot exhausted",
+    "handoff": "4 chains of dependent questions with known answers; 'handoff' = every turn answered by a different model from the full history (one big LLM), 'solo' = one model"
+  },
+  "run": {
+    "date": "2026-10-20",
+    "interrupted": "at ~58 min of 90: `make fclean` (14:26) deleted .venv and .env, every request then failed with FileNotFoundError; Mistral slots had finished (3 min window)"
+  },
+  "rate_limits": {
+    "gemini": {
+      "gemini-3-flash-preview": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": 20,
+        "keys_share_one_quota": true,
+        "shared_evidence": "all 5 keys refused after 16 successes in total (< 20/key): one project quota (probable)",
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 2,
+            "status": "exhausted_daily",
+            "minute_429": 3,
+            "errors": 0,
+            "elapsed_s": 179,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 2,
+            "ok": 3,
+            "status": "exhausted_daily",
+            "minute_429": 3,
+            "errors": 0,
+            "elapsed_s": 180,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 3,
+            "ok": 4,
+            "status": "exhausted_daily",
+            "minute_429": 3,
+            "errors": 0,
+            "elapsed_s": 179,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 4,
+            "ok": 2,
+            "status": "exhausted_daily",
+            "minute_429": 3,
+            "errors": 0,
+            "elapsed_s": 179,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 5,
+            "ok": 5,
+            "status": "exhausted_daily",
+            "minute_429": 4,
+            "errors": 0,
+            "elapsed_s": 180,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          }
+        ]
+      },
+      "gemini-3.1-flash-lite": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 22,
+            "status": "interrupted",
+            "minute_429": 17,
+            "errors": 31,
+            "elapsed_s": 3601,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 49,
+            "status": "interrupted",
+            "minute_429": 17,
+            "errors": 31,
+            "elapsed_s": 6208,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 62,
+            "status": "interrupted",
+            "minute_429": 13,
+            "errors": 31,
+            "elapsed_s": 3638,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 71,
+            "status": "interrupted",
+            "minute_429": 11,
+            "errors": 31,
+            "elapsed_s": 3627,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 63,
+            "status": "interrupted",
+            "minute_429": 13,
+            "errors": 31,
+            "elapsed_s": 3649,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      },
+      "gemini-3.5-flash": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": 20,
+        "keys_share_one_quota": true,
+        "shared_evidence": "all 5 keys refused after 0 successes in total (< 20/key): one project quota (probable)",
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 2,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 3,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 4,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 5,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          }
+        ]
+      },
+      "gemini-3.5-flash-lite": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 45,
+            "status": "interrupted",
+            "minute_429": 18,
+            "errors": 31,
+            "elapsed_s": 4903,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 46,
+            "status": "interrupted",
+            "minute_429": 18,
+            "errors": 31,
+            "elapsed_s": 4903,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 48,
+            "status": "interrupted",
+            "minute_429": 18,
+            "errors": 31,
+            "elapsed_s": 3570,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 55,
+            "status": "interrupted",
+            "minute_429": 19,
+            "errors": 31,
+            "elapsed_s": 4904,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 73,
+            "status": "interrupted",
+            "minute_429": 18,
+            "errors": 31,
+            "elapsed_s": 3571,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      },
+      "gemini-3.6-flash": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": 20,
+        "keys_share_one_quota": true,
+        "shared_evidence": "all 5 keys refused after 0 successes in total (< 20/key): one project quota (probable)",
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 2,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 0,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 3,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 4,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 5,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          }
+        ]
+      },
+      "gemini-3.7-flash": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": 20,
+        "keys_share_one_quota": true,
+        "shared_evidence": "all 5 keys refused after 3 successes in total (< 20/key): one project quota (probable)",
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 1,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 41,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 2,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 1,
+            "errors": 0,
+            "elapsed_s": 58,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 3,
+            "ok": 1,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 40,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 4,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 1,
+            "elapsed_s": 66,
+            "detail": "ReadTimeout"
+          },
+          {
+            "key": 5,
+            "ok": 1,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 51,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          }
+        ]
+      },
+      "gemini-3.8-flash": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": 20,
+        "keys_share_one_quota": true,
+        "shared_evidence": "all 5 keys refused after 0 successes in total (< 20/key): one project quota (probable)",
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 1,
+            "errors": 0,
+            "elapsed_s": 58,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 2,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 0,
+            "elapsed_s": 1,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          },
+          {
+            "key": 3,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 1,
+            "elapsed_s": 66,
+            "detail": "ReadTimeout"
+          },
+          {
+            "key": 4,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 0,
+            "errors": 1,
+            "elapsed_s": 66,
+            "detail": "ReadTimeout"
+          },
+          {
+            "key": 5,
+            "ok": 0,
+            "status": "exhausted_daily",
+            "minute_429": 1,
+            "errors": 0,
+            "elapsed_s": 58,
+            "detail": "[{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-"
+          }
+        ]
+      },
+      "gemma-4-26b-a4b-it": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 86,
+            "status": "interrupted",
+            "minute_429": 10,
+            "errors": 31,
+            "elapsed_s": 3484,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 83,
+            "status": "interrupted",
+            "minute_429": 11,
+            "errors": 31,
+            "elapsed_s": 3500,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 86,
+            "status": "interrupted",
+            "minute_429": 11,
+            "errors": 31,
+            "elapsed_s": 3525,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 82,
+            "status": "interrupted",
+            "minute_429": 12,
+            "errors": 31,
+            "elapsed_s": 3511,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 68,
+            "status": "interrupted",
+            "minute_429": 13,
+            "errors": 31,
+            "elapsed_s": 3494,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      },
+      "gemma-4-31b-it": {
+        "keys": 5,
+        "per_minute": {},
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 35,
+            "status": "interrupted",
+            "minute_429": 0,
+            "errors": 31,
+            "elapsed_s": 3554,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 32,
+            "status": "interrupted",
+            "minute_429": 0,
+            "errors": 31,
+            "elapsed_s": 3566,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 35,
+            "status": "interrupted",
+            "minute_429": 0,
+            "errors": 31,
+            "elapsed_s": 3548,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 28,
+            "status": "interrupted",
+            "minute_429": 0,
+            "errors": 31,
+            "elapsed_s": 3504,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 39,
+            "status": "interrupted",
+            "minute_429": 0,
+            "errors": 31,
+            "elapsed_s": 3559,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      }
+    },
+    "groq": {
+      "openai/gpt-oss-120b": {
+        "keys": 5,
+        "per_minute": {
+          "tpm": 8000
+        },
+        "daily_requests_per_key": 1000,
+        "keys_share_one_quota": true,
+        "shared_evidence": "remaining-requests fell by 604 on every key while each key sent at most 155",
+        "remaining_requests_now": 396,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 124,
+            "status": "interrupted",
+            "minute_429": 326,
+            "errors": 31,
+            "elapsed_s": 3610,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 155,
+            "status": "interrupted",
+            "minute_429": 347,
+            "errors": 31,
+            "elapsed_s": 3610,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 104,
+            "status": "interrupted",
+            "minute_429": 336,
+            "errors": 31,
+            "elapsed_s": 3630,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 99,
+            "status": "interrupted",
+            "minute_429": 336,
+            "errors": 31,
+            "elapsed_s": 3630,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 109,
+            "status": "interrupted",
+            "minute_429": 333,
+            "errors": 31,
+            "elapsed_s": 3630,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      },
+      "openai/gpt-oss-20b": {
+        "keys": 5,
+        "per_minute": {
+          "tpm": 8000
+        },
+        "daily_requests_per_key": 1000,
+        "keys_share_one_quota": true,
+        "shared_evidence": "remaining-requests fell by 551 on every key while each key sent at most 156",
+        "remaining_requests_now": 449,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 105,
+            "status": "interrupted",
+            "minute_429": 335,
+            "errors": 31,
+            "elapsed_s": 3624,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 113,
+            "status": "interrupted",
+            "minute_429": 339,
+            "errors": 31,
+            "elapsed_s": 3629,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 156,
+            "status": "interrupted",
+            "minute_429": 348,
+            "errors": 31,
+            "elapsed_s": 3609,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 109,
+            "status": "interrupted",
+            "minute_429": 335,
+            "errors": 31,
+            "elapsed_s": 3629,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 94,
+            "status": "interrupted",
+            "minute_429": 332,
+            "errors": 31,
+            "elapsed_s": 3625,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      },
+      "qwen/qwen3.8-27b": {
+        "keys": 5,
+        "per_minute": {
+          "tpm": 8000
+        },
+        "daily_requests_per_key": 1000,
+        "keys_share_one_quota": true,
+        "shared_evidence": "remaining-requests fell by 574 on every key while each key sent at most 136",
+        "remaining_requests_now": 426,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 133,
+            "status": "interrupted",
+            "minute_429": 356,
+            "errors": 31,
+            "elapsed_s": 3629,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 2,
+            "ok": 106,
+            "status": "interrupted",
+            "minute_429": 349,
+            "errors": 31,
+            "elapsed_s": 3629,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 3,
+            "ok": 123,
+            "status": "interrupted",
+            "minute_429": 360,
+            "errors": 31,
+            "elapsed_s": 3611,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 4,
+            "ok": 102,
+            "status": "interrupted",
+            "minute_429": 337,
+            "errors": 31,
+            "elapsed_s": 3625,
+            "detail": "FileNotFoundError"
+          },
+          {
+            "key": 5,
+            "ok": 136,
+            "status": "interrupted",
+            "minute_429": 360,
+            "errors": 31,
+            "elapsed_s": 3611,
+            "detail": "FileNotFoundError"
+          }
+        ]
+      }
+    },
+    "mistral": {
+      "codestral-2508": {
+        "keys": 5,
+        "per_minute": {
+          "rpm": 125,
+          "tpm": 625000
+        },
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 80,
+            "status": "per_minute_only",
+            "minute_429": 27,
+            "errors": 0,
+            "elapsed_s": 181
+          },
+          {
+            "key": 2,
+            "ok": 78,
+            "status": "per_minute_only",
+            "minute_429": 28,
+            "errors": 0,
+            "elapsed_s": 180
+          },
+          {
+            "key": 3,
+            "ok": 75,
+            "status": "per_minute_only",
+            "minute_429": 28,
+            "errors": 0,
+            "elapsed_s": 181
+          },
+          {
+            "key": 4,
+            "ok": 77,
+            "status": "per_minute_only",
+            "minute_429": 27,
+            "errors": 0,
+            "elapsed_s": 181
+          },
+          {
+            "key": 5,
+            "ok": 71,
+            "status": "per_minute_only",
+            "minute_429": 27,
+            "errors": 0,
+            "elapsed_s": 181
+          }
+        ]
+      },
+      "ministral-14b-2512": {
+        "keys": 5,
+        "per_minute": {
+          "rpm": 30,
+          "tpm": 937500
+        },
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 18,
+            "status": "per_minute_only",
+            "minute_429": 30,
+            "errors": 0,
+            "elapsed_s": 181
+          },
+          {
+            "key": 2,
+            "ok": 15,
+            "status": "per_minute_only",
+            "minute_429": 30,
+            "errors": 0,
+            "elapsed_s": 181
+          },
+          {
+            "key": 3,
+            "ok": 15,
+            "status": "per_minute_only",
+            "minute_429": 31,
+            "errors": 0,
+            "elapsed_s": 181
+          },
+          {
+            "key": 4,
+            "ok": 19,
+            "status": "per_minute_only",
+            "minute_429": 30,
+            "errors": 0,
+            "elapsed_s": 182
+          },
+          {
+            "key": 5,
+            "ok": 23,
+            "status": "per_minute_only",
+            "minute_429": 30,
+            "errors": 0,
+            "elapsed_s": 181
+          }
+        ]
+      },
+      "ministral-3b-2512": {
+        "keys": 5,
+        "per_minute": {
+          "rpm": 750,
+          "tpm": 1300000
+        },
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 437,
+            "status": "per_minute_only",
+            "minute_429": 2,
+            "errors": 0,
+            "elapsed_s": 182
+          },
+          {
+            "key": 2,
+            "ok": 439,
+            "status": "per_minute_only",
+            "minute_429": 2,
+            "errors": 0,
+            "elapsed_s": 182
+          },
+          {
+            "key": 3,
+            "ok": 456,
+            "status": "per_minute_only",
+            "minute_429": 2,
+            "errors": 0,
+            "elapsed_s": 182
+          },
+          {
+            "key": 4,
+            "ok": 436,
+            "status": "per_minute_only",
+            "minute_429": 2,
+            "errors": 0,
+            "elapsed_s": 183
+          },
+          {
+            "key": 5,
+            "ok": 445,
+            "status": "per_minute_only",
+            "minute_429": 2,
+            "errors": 0,
+            "elapsed_s": 183
+          }
+        ]
+      },
+      "ministral-8b-2512": {
+        "keys": 5,
+        "per_minute": {
+          "rpm": 188,
+          "tpm": 625000
+        },
+        "daily_requests_per_key": null,
+        "keys_share_one_quota": false,
+        "per_key": [
+          {
+            "key": 1,
+            "ok": 123,
+            "status": "per_minute_only",
+            "minute_429": 20,
+            "errors": 0,
+            "elapsed_s": 180
+          },
+          {
+            "key": 2,
+            "ok": 121,
+            "status": "per_minute_only",
+            "minute_429": 23,
+            "errors": 0,
+            "elapsed_s": 180
+          },
+          {
+            "key": 3,
+            "ok": 126,
+            "status": "per_minute_only",
+            "minute_429": 23,
+            "errors": 0,
+            "elapsed_s": 180
+          },
+          {
+            "key": 4,
+            "ok": 108,
+            "status": "per_minute_only",
+            "minute_429": 21,
+            "errors": 0,
+            "elapsed_s": 180
+          },
+          {
+            "key": 5,
+            "ok": 109,
+            "status": "per_minute_only",
+            "minute_429": 23,
+            "errors": 0,
+            "elapsed_s": 180
+          }
+        ]
+      }
+    }
+  },
+  "requests_to_exhaust_project": {
+    "total": 1578128,
+    "total_without_mistral": 4208,
+    "by_provider": {
+      "gemini": 1208,
+      "groq": 3000,
+      "mistral": 1573920
+    },
+    "by_model": {
+      "gemini": {
+        "gemini-3-flash-preview": {
+          "requests": 20,
+          "method": "daily quota 20 shared by all keys",
+          "exhausted_now": true
+        },
+        "gemini-3.1-flash-lite": {
+          "requests": 267,
+          "method": "lower bound: run interrupted before the daily 429",
+          "exhausted_now": false
+        },
+        "gemini-3.5-flash": {
+          "requests": 20,
+          "method": "daily quota 20 shared by all keys",
+          "exhausted_now": true
+        },
+        "gemini-3.5-flash-lite": {
+          "requests": 267,
+          "method": "lower bound: run interrupted before the daily 429",
+          "exhausted_now": false
+        },
+        "gemini-3.6-flash": {
+          "requests": 20,
+          "method": "daily quota 20 shared by all keys",
+          "exhausted_now": true
+        },
+        "gemini-3.7-flash": {
+          "requests": 20,
+          "method": "daily quota 20 shared by all keys",
+          "exhausted_now": true
+        },
+        "gemini-3.8-flash": {
+          "requests": 20,
+          "method": "daily quota 20 shared by all keys",
+          "exhausted_now": true
+        },
+        "gemma-4-26b-a4b-it": {
+          "requests": 405,
+          "method": "lower bound: run interrupted before the daily 429",
+          "exhausted_now": false
+        },
+        "gemma-4-31b-it": {
+          "requests": 169,
+          "method": "lower bound: run interrupted before the daily 429",
+          "exhausted_now": false
+        }
+      },
+      "groq": {
+        "openai/gpt-oss-120b": {
+          "requests": 1000,
+          "method": "daily quota 1000 shared by all keys",
+          "exhausted_now": false
+        },
+        "openai/gpt-oss-20b": {
+          "requests": 1000,
+          "method": "daily quota 1000 shared by all keys",
+          "exhausted_now": false
+        },
+        "qwen/qwen3.8-27b": {
+          "requests": 1000,
+          "method": "daily quota 1000 shared by all keys",
+          "exhausted_now": false
+        }
+      },
+      "mistral": {
+        "codestral-2508": {
+          "requests": 180000,
+          "method": "no daily cap: rpm x 1440 (keys counted once: sharing unknown, no 429 seen), monthly token budget not exposed",
+          "exhausted_now": false
+        },
+        "ministral-14b-2512": {
+          "requests": 43200,
+          "method": "no daily cap: rpm x 1440 (keys counted once: sharing unknown, no 429 seen), monthly token budget not exposed",
+          "exhausted_now": false
+        },
+        "ministral-3b-2512": {
+          "requests": 1080000,
+          "method": "no daily cap: rpm x 1440 (keys counted once: sharing unknown, no 429 seen), monthly token budget not exposed",
+          "exhausted_now": false
+        },
+        "ministral-8b-2512": {
+          "requests": 270720,
+          "method": "no daily cap: rpm x 1440 (keys counted once: sharing unknown, no 429 seen), monthly token budget not exposed",
+          "exhausted_now": false
+        }
+      }
+    },
+    "requests_actually_sent_ok_during_drain": 6166
+  },
+  "availability_after_drain": {
+    "models_exhausted": 5,
+    "models_total": 16,
+    "models_still_answering": [
+      "gemini-3.1-flash-lite",
+      "gemini-3.5-flash-lite",
+      "gemma-4-26b-a4b-it",
+      "gemma-4-31b-it",
+      "openai/gpt-oss-120b",
+      "openai/gpt-oss-20b",
+      "qwen/qwen3.8-27b",
+      "codestral-2508",
+      "ministral-14b-2512",
+      "ministral-3b-2512",
+      "ministral-8b-2512"
+    ]
+  },
+  "context_handoff": {
+    "handoff": {
+      "runs": 4,
+      "completed_runs": 4,
+      "step_accuracy": 0.819,
+      "final_answer_accuracy": 0.75
+    },
+    "solo": {
+      "runs": 12,
+      "completed_runs": 8,
+      "step_accuracy": 0.724,
+      "final_answer_accuracy": 0.417
+    },
+    "solo_by_model": {
+      "openai/gpt-oss-120b": {
+        "final_answer_accuracy": 1.0,
+        "step_accuracy": 1.0
+      },
+      "gemini-3.5-flash": {
+        "final_answer_accuracy": 0.0,
+        "step_accuracy": 0.483
+      },
+      "codestral-2508": {
+        "final_answer_accuracy": 0.25,
+        "step_accuracy": 0.69
+      }
+    },
+    "chains": [
+      {
+        "chain": "state_arithmetic",
+        "mode": "handoff",
+        "models_used": [
+          "gemini-3.5-flash-lite",
+          "gemini-3.7-flash",
+          "gemini-3.8-flash",
+          "openai/gpt-oss-120b",
+          "openai/gpt-oss-20b",
+          "qwen/qwen3.8-27b"
+        ],
+        "step_accuracy": 0.875,
+        "final_correct": true,
+        "errors": [
+          {
+            "step": 3,
+            "model": "openai/gpt-oss-20b",
+            "expected": "56",
+            "got": "1. Initial value: 17"
+          }
+        ]
+      },
+      {
+        "chain": "state_arithmetic",
+        "mode": "solo",
+        "models_used": [
+          "openai/gpt-oss-120b"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "state_arithmetic",
+        "mode": "solo",
+        "models_used": [
+          "gemini-3.5-flash"
+        ],
+        "step_accuracy": 0.5,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 5,
+            "model": null,
+            "expected": "631",
+            "got": null,
+            "error": "no model answered: gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429"
+          }
+        ]
+      },
+      {
+        "chain": "state_arithmetic",
+        "mode": "solo",
+        "models_used": [
+          "codestral-2508"
+        ],
+        "step_accuracy": 0.125,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 2,
+            "model": "codestral-2508",
+            "expected": "32",
+            "got": "56"
+          },
+          {
+            "step": 3,
+            "model": "codestral-2508",
+            "expected": "56",
+            "got": "62"
+          },
+          {
+            "step": 4,
+            "model": "codestral-2508",
+            "expected": "136",
+            "got": "336"
+          },
+          {
+            "step": 5,
+            "model": "codestral-2508",
+            "expected": "631",
+            "got": "633"
+          },
+          {
+            "step": 6,
+            "model": "codestral-2508",
+            "expected": "529",
+            "got": "537"
+          },
+          {
+            "step": 7,
+            "model": "codestral-2508",
+            "expected": "23",
+            "got": "538"
+          },
+          {
+            "step": 8,
+            "model": "codestral-2508",
+            "expected": "736",
+            "got": "32864"
+          }
+        ]
+      },
+      {
+        "chain": "memory_recall",
+        "mode": "handoff",
+        "models_used": [
+          "gemini-3-flash-preview",
+          "gemini-3.1-flash-lite",
+          "gemini-3.5-flash-lite",
+          "gemini-3.6-flash"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "memory_recall",
+        "mode": "solo",
+        "models_used": [
+          "openai/gpt-oss-120b"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "memory_recall",
+        "mode": "solo",
+        "models_used": [
+          "gemini-3.5-flash"
+        ],
+        "step_accuracy": 0.8333333333333334,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 6,
+            "model": null,
+            "expected": "4BE7XK1MR2AQ",
+            "got": null,
+            "error": "no model answered: gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429"
+          }
+        ]
+      },
+      {
+        "chain": "memory_recall",
+        "mode": "solo",
+        "models_used": [
+          "codestral-2508"
+        ],
+        "step_accuracy": 0.8333333333333334,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 6,
+            "model": "codestral-2508",
+            "expected": "4BE7XK1MR2AQ",
+            "got": "1MR2AQKX7"
+          }
+        ]
+      },
+      {
+        "chain": "code_trace",
+        "mode": "handoff",
+        "models_used": [
+          "codestral-2508",
+          "gemini-3-flash-preview",
+          "gemini-3.1-flash-lite",
+          "gemma-4-31b-it"
+        ],
+        "step_accuracy": 0.4,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 1,
+            "model": "gemini-3-flash-preview",
+            "expected": "8",
+            "got": "4."
+          },
+          {
+            "step": 3,
+            "model": "gemma-4-31b-it",
+            "expected": "111",
+            "got": "    - 27 -> 82 -> 41 -> 124 -> 62 -> 31 -> 94 -> 47 -> 142 -> 71 -> 214 -> 107 -"
+          },
+          {
+            "step": 5,
+            "model": "codestral-2508",
+            "expected": "2",
+            "got": "6"
+          }
+        ]
+      },
+      {
+        "chain": "code_trace",
+        "mode": "solo",
+        "models_used": [
+          "openai/gpt-oss-120b"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "code_trace",
+        "mode": "solo",
+        "models_used": [
+          "gemini-3.5-flash"
+        ],
+        "step_accuracy": 0.6,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 4,
+            "model": null,
+            "expected": "135",
+            "got": null,
+            "error": "no model answered: gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429"
+          }
+        ]
+      },
+      {
+        "chain": "code_trace",
+        "mode": "solo",
+        "models_used": [
+          "codestral-2508"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "logic_puzzle",
+        "mode": "handoff",
+        "models_used": [
+          "codestral-2508",
+          "ministral-14b-2512",
+          "ministral-3b-2512",
+          "ministral-8b-2512",
+          "qwen/qwen3.8-27b"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "logic_puzzle",
+        "mode": "solo",
+        "models_used": [
+          "openai/gpt-oss-120b"
+        ],
+        "step_accuracy": 1.0,
+        "final_correct": true,
+        "errors": []
+      },
+      {
+        "chain": "logic_puzzle",
+        "mode": "solo",
+        "models_used": [],
+        "step_accuracy": 0.0,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 1,
+            "model": null,
+            "expected": "noted",
+            "got": null,
+            "error": "no model answered: gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429; gemini-3.5-flash: 429"
+          }
+        ]
+      },
+      {
+        "chain": "logic_puzzle",
+        "mode": "solo",
+        "models_used": [
+          "codestral-2508"
+        ],
+        "step_accuracy": 0.8,
+        "final_correct": false,
+        "errors": [
+          {
+            "step": 5,
+            "model": "codestral-2508",
+            "expected": "Cy-4",
+            "got": "Dee-3"
+          }
+        ]
+      }
+    ]
+  }
+}

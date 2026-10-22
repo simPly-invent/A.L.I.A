@@ -1,10 +1,16 @@
-*This project has been created as part of the 42 curriculum by mobenais, bclairot.*
+*Alia — A.L.I.A, Assistante Logicielle Intelligente et Attentive — by
+mobenais. It started as jarvis, a project of the 42 curriculum, and has
+since grown well beyond it.*
 
-# freecode
+# Alia
 
-freecode is a coding assistant for the terminal. Start it in any directory and
+Alia is a coding assistant for the terminal. Start it in any directory and
 talk to it: it reads, searches and edits the files of that directory, can look
-things up on the web, and runs every step as Python code in a sandbox.
+things up on the web, and runs every step as Python code in a sandbox. It
+answers aloud with a French voice, and `/talk` turns it into a voice
+conversation.
+
+How every part works, pipeline by pipeline: [DOCUMENTATION.md](DOCUMENTATION.md).
 
 ## Table of Contents
 
@@ -18,7 +24,7 @@ things up on the web, and runs every step as Python code in a sandbox.
 ## Install
 
 ```bash
-make install        # uv sync, asks for the API keys, adds the `freecode` alias
+make install        # uv sync, asks for the API keys, adds the `alia` alias
 source ~/.zshrc
 ```
 
@@ -26,7 +32,9 @@ The pieces can be run on their own:
 
 ```bash
 make keys           # (re)enter the API keys, stored in .env (chmod 600)
-make alias          # add or update the `freecode` alias in ~/.zshrc
+make alias          # add or update the `alia` alias in ~/.zshrc
+make voice          # download the voices reading the answers and Whisper for /talk (~600 MB, ~2 GB more on Apple Silicon)
+sh uninstall.sh     # remove the command and the alias; asks before removing the install, history, voices and models (--yes: all)
 ```
 
 `make keys` asks for every `*_API_KEY` of `.env.example` (Groq, Gemini,
@@ -37,12 +45,13 @@ Mistral). Several keys of one provider go on one line, separated by commas: on a
 
 ```bash
 cd ~/some/project
-freecode                                # agent mode on the current directory
-freecode --model-name <model>           # see /models
-freecode --allow-shell                  # also give the model a run_command tool
-freecode --no-network                   # no internet, no web tools
-freecode --no-tools                     # plain chat, no file access
-freecode --root path/to/project         # another directory than the current one
+alia                                # agent mode on the current directory
+alia --model-name <model>           # see /models
+alia --allow-shell                  # run system commands without asking first
+alia --no-network                   # no internet, no web tools
+alia --no-tools                     # plain chat, no file access
+alia --no-voice                     # do not read the answers aloud
+alia --root path/to/project         # another directory than the current one
 ```
 
 From the repository, `make chat` does the same on the repository itself.
@@ -54,11 +63,21 @@ In the chat:
 | `/agent`       | agent mode: the model reads and edits files (default) |
 | `/chat`        | plain conversation, no tools (fewer tokens)         |
 | `/check [on\|off]` | verify the result against the request before finishing (default on) |
-| `/diff [path]` | colored diff of what freecode changed, no tokens used |
+| `/diff [path]` | colored diff of what alia changed, no tokens used |
+| `/undo` | put back the files the last turn wrote, edited or deleted; repeat it to go further back. A file changed since that turn is left alone |
+| `/commands [on\|off]` | ask before each step that runs a system command (default on, off with `--allow-shell`) |
+| `/allow [command]` | list the commands that never ask (in `~/.config/alia/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
+| `/disallow command` | remove a command from that list |
+| `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
+| `/voice [on\|off]` | toggle the voice (or set it): reads the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). On Apple Silicon the voice is an XTTS-v2 voice (`XTTS_VOICE` in `src/speech.py`, see `xtts_voices.json`) on the GPU (about 2 GB, non-commercial CPML license): it warms up once, for about a minute, a bar replacing the prompt meanwhile, then stays loaded: `/voice off` and `/voice on` are instant. Elsewhere, or with `ALIA_TTS=piper`, Piper's French "pierre". `make voice` downloads them; without either, `say` on macOS (Thomas, or `ALIA_VOICE`), `espeak` elsewhere |
+| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for about 1 second (`SEND_SILENCE_SECONDS`). The answer is short and spoken, written word by word as it is read; with headphones you can interrupt alia by speaking; saying "au revoir Alia" (or "fin de l'écoute", "stop") ends `/talk`. Typed messages are not affected. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
+| `/history [word]` | past conversations, newest first, or those containing a word; every exchange is saved in `~/.local/share/alia/history/` |
+| `/resume n` | take back conversation `n` of `/history`: alia gets its context again, and what follows is added to it |
 | `/model [name]`| show or change the model                            |
 | `/models`      | list the allowed models                             |
 | `/keys`        | API key rotation per provider                       |
 | `/tokens`      | tokens used and history size                        |
+| `/bench`       | 429s per model, and how many models can still answer |
 | `/clear`       | forget the conversation                             |
 | `/exit`        | quit (or Ctrl+D)                                    |
 
@@ -83,12 +102,14 @@ on top of `src/agent_loop.py`) that ends when the model writes `Answer:`.
 5. **Provider failures.** On 429 the next key of the provider is used; when a
    provider is exhausted the loop switches to the next model of `models.json`
    with a handover note. A 413 shrinks the history.
-6. **Verification.** When the model answers after running code, it is not
-   done yet: it gets the request back and must check every requirement (and
+6. **Verification.** When the turn changed the project or ran something in
+   it (a file written, a command, a program, an install), the answer is not
+   final yet: it gets the request back and must check every requirement (and
    those of any document the request refers to, such as a subject) against
    the project, fixing what is missing. The turn ends only on
    `Answer: [verified] ...`, or after `CHAT_MAX_CHECKS` (3) checks, flagged
-   as not verified. A question answered without running code ends at once.
+   as not verified. A question that only read files or searched the web ends
+   at once, and example code is never run to demonstrate an explanation.
 7. **Memory.** Once a turn ends it is compacted to (question, answer, tools used),
    so a long conversation does not drag old observations along.
 
@@ -110,10 +131,15 @@ the server's process, never in the sandbox.
 | `delete_file(filepath, recursive)` | delete a file or a directory (`recursive=True` for a non-empty one) |
 | `search_code(pattern, file_pattern)` | regex search across the project |
 | `get_diff()` | `git diff` of the uncommitted changes |
-| `session_diff(filepath)` | diff of what freecode itself changed since it started (new and deleted files included, works outside git) |
+| `session_diff(filepath)` | diff of what alia itself changed since it started (new and deleted files included, works outside git) |
 | `web_search(query)` | DuckDuckGo results: title, URL, snippet |
 | `fetch_url(url)` | visible text of a web page |
-| `run_command(command)` | shell command in the project (`--allow-shell` only) |
+| `read_image(filepath, question)` | an image of the project (screenshot, diagram, photo of a subject) read by a vision model: its text copied exactly, then what it shows; the first of `VISION_MODELS` with a key and quota answers (network only) |
+| `history(date, query)` / `history_read(conversation_id)` | the conversations saved by alia (all projects), read only: to come back to one by its day or its subject |
+| `install_package(packages)` | pip install into alia's Python, after the user's approval (network only) |
+| `run_code(language, code, stdin, args, flags, files, timeout)` | compile and run a C, C++, Rust, Go, Java, JavaScript, Python or Bash program in a temporary directory, with CPU, file-size and (native code) memory limits; the build log, output, exit code or crash signal come back (not with `--restricted`, unless `--allow-shell`) |
+| `run_command(command)` | any shell command in the project; the user approves each step that runs a command (`run_command`, `subprocess`, `os.system`), unless `--allow-shell` or `/commands off` |
+| `diagnostics(filepath)` | errors and warnings of the file's checker: ruff/flake8, gcc/g++ `-fsyntax-only`, `cargo check`/rustc, `go vet`, javac, `node --check`, shellcheck/`bash -n`, JSON/TOML parsing. Run automatically after every step that edits files, its report appended to the Observation (`/diagnostics off` to stop) |
 
 The sandbox can be tried without an LLM:
 
@@ -146,9 +172,9 @@ required):
 - **Filesystem** — `_restricted_open` wraps `open()`: normalizes `str`/`bytes`
   paths and resolves them with `os.path.realpath` *before* comparing them against
   `allowed_directories`, so a traversal like `<project>/../etc/passwd` can't escape
-  the allowlist. In freecode the only allowed directory is the project, which is
+  the allowlist. In alia the only allowed directory is the project, which is
   also the worker's working directory.
-- **Network** — allowed in freecode (`SandboxConfig.allow_network`). With
+- **Network** — allowed in alia (`SandboxConfig.allow_network`). With
   `--no-network`, `socket.socket` is replaced with a call that always raises, inside
   the worker process only, and the audit hook refuses the socket events.
 - **Builtins** — the child's namespace only exposes an explicit allowlist of
@@ -207,15 +233,36 @@ functions and the generated manual (`get_manual()`) automatically.
 - [Model Context Protocol](https://modelcontextprotocol.io/) — the protocol the
   sandbox speaks to the tool server
 
+### Credits
+
+alia is maintained by **mobenais**. The sandbox (`src/sandbox/`), the MCP
+client and the first version of the tool server were written by **bclairot**
+when the project, then named jarvis, was a two-person 42 project.
+
 ### AI usage
 
-On the **execution side (bclairot)**, an AI coding assistant was used to explain
-concepts (MCP, an asyncio loop running in a thread, `multiprocessing` IPC, Docker exec) from which
-the core of the sandbox, the MCP client and the tool servers was written by hand; to write the
-docstrings; and, after a review of the project against the subject.
-It also drafted this README. Every change was reviewed and committed by bclairot.
+AI coding assistants were used throughout the project; this section says
+where, as honestly as possible.
 
-On the **agent side (mobenais)**, an AI coding assistant was used to review and
-refactor code (extraction, shared CLI helpers, English naming, flake8), to check
-which free-tier models answer with real API calls, to write the benchmark scripts and simulations
-of provider failures, and to draft the benchmark report from the measured data.
+- **Sandbox side (bclairot, 42 project).** An assistant explained concepts
+  (MCP, an asyncio loop in a thread, `multiprocessing` IPC, Docker exec) from
+  which the core of the sandbox, the MCP client and the tool servers were
+  written by hand; it wrote the docstrings, reviewed the project against the
+  subject and drafted the first README. Every change was reviewed and
+  committed by bclairot.
+- **Agent side (mobenais, 42 project).** An assistant reviewed and
+  refactored code (extraction, shared CLI helpers, English naming, flake8),
+  checked which free-tier models answer with real API calls, wrote the
+  benchmark scripts and the simulations of provider failures, and drafted
+  the benchmark report from the measured data.
+- **Since then (mobenais).** Most of the code added after the 42 project
+  was written by Claude Code (Anthropic's coding assistant), directed by
+  mobenais: the voice (Piper, then XTTS with its warm-up bar, pauses,
+  pronunciations, streaming and direct playback), `/talk` (microphone,
+  Whisper, noise reduction, end-of-speech detection), the streamed answers,
+  Alia's persona and the prompt-injection guard, the handling of
+  explanation-only requests, the cleanup of the code comments, and
+  DOCUMENTATION.md. mobenais chose each feature and its behavior, tested it
+  on a real machine, reported what failed (Whisper mishearing the spoken
+  "point", XTTS humming on short sentences, the voice too slow to start),
+  and reviewed and committed every change.

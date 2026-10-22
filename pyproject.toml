@@ -1,5 +1,5 @@
 [project]
-name = "freecode"
+name = "alia"
 version = "0.1.0"
 requires-python = "==3.10.*"
 dependencies = [
@@ -9,11 +9,19 @@ dependencies = [
     "python-dotenv>=1.0",
     "dill>=0.3",
     "mcp-types>=2.0.0",
+    "textual>=8.2.8",
+    "piper-tts>=1.8",
+    "coqui-tts[codec]>=0.27 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "torch>=2.5 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "torchaudio>=2.5 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "faster-whisper>=1.1",
+    "sounddevice>=0.5",
+    "noisereduce>=3.0",
 ]
 
 [project.scripts]
 sandbox = "src.sandbox.cli:main"
-freecode = "agent_chat.__main__:entry"
+alia = "agent_chat.__main__:entry"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10", "flake8>=7.0"]
@@ -32,8 +40,8 @@ testpaths = ["tests"]
 exclude = ["^\\.venv/"]
 
 [[tool.mypy.overrides]]
-# Third-party package that ships no type information.
-module = ["dill.*"]
+# Third-party packages that ship no type information.
+module = ["dill.*", "TTS.*", "faster_whisper.*", "sounddevice.*", "noisereduce.*", "tqdm.*"]
 ignore_missing_imports = true
 
 [tool.ruff.lint.per-file-ignores]

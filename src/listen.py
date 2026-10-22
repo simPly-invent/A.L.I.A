@@ -1,0 +1,375 @@
+"""Listen to the microphone and transcribe what is said, for /talk.
+
+The audio is cut at each silence, and at each one the whole message said
+so far is transcribed again locally by Whisper (faster-whisper): alone, a
+short word like "point" is misheard ("Au revoir", "Pour"), at the end of
+its sentence it is not. The TUI shows the text, and the message is sent
+when the speaker stays silent for SEND_SILENCE_SECONDS: a spoken "point"
+cannot be the signal, Whisper hears it as punctuation or as another word.
+Then clear() starts the next message. While
+paused (alia thinking or speaking) the microphone is ignored, so that
+alia never hears itself. Each piece is cleaned of the background noise
+(fan, keyboard, room) before Whisper hears it, keeping the voice.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import re
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import cache
+from typing import Any
+
+import numpy as np
+
+# Whisper model: change it, then run `make voice`.
+STT_MODEL = "small"
+LANGUAGE = "fr"
+# Vocabulary hint for Whisper.
+PROMPT = ("Conversation avec Alia, assistante de programmation : Python, "
+          "liste, tuple, dictionnaire, classe, fonction, variable, fichier, "
+          "Docker, commit, push, API, terminal.")
+# Microphone: ALIA_MIC names one (part of its name), otherwise the Mac's
+# own, so that a Bluetooth headset is never switched to its phone profile
+# (its sound would be a call's); else the system's default. A microphone still
+# silent MIC_READY_SECONDS after opening (a headset switching profile, or
+# not worn) is replaced; one sending nothing for MIC_LOST_SECONDS was
+# disconnected, and the choice is made again.
+MIC_ENV = "ALIA_MIC"
+BUILT_IN_MIC = re.compile(r"macbook|imac|built-in|intégré|internal",
+                          re.IGNORECASE)
+MIC_READY_SECONDS = 4.0
+MIC_LOST_SECONDS = 1.5
+# Interrupting alia while he speaks (barge_in): speech louder than
+# usual by BARGE_RATIO for BARGE_BLOCKS (~0.25 s). Only with headphones:
+# through speakers the microphone would hear alia and cut him off.
+BARGE_BLOCKS = 8
+BARGE_RATIO = 2.0
+SPEAKERS = re.compile(r"haut-parleur|speaker|macbook|imac|built-in|intégré"
+                      r"|hdmi|display|écran|moniteur", re.IGNORECASE)
+SAMPLE_RATE = 16000
+BLOCK_SECONDS = 0.03
+# Speech: louder than MIN_LEVEL and NOISE_RATIO times the noise floor.
+MIN_LEVEL = 0.01
+NOISE_RATIO = 3.0
+START_BLOCKS = 3  # ~0.1 s
+PREROLL_SECONDS = 0.3
+END_SILENCE_SECONDS = 0.4
+MIN_SPEECH_SECONDS = 0.2
+MAX_PIECE_SECONDS = 20
+# Silence between two pieces of a message.
+GAP_SECONDS = 0.3
+# Silence that ends and sends the message.
+SEND_SILENCE_SECONDS = 1.0
+BEAM_SIZE = 1
+# Whisper hallucinations on silence, dropped.
+MAX_NO_SPEECH = 0.6
+MIN_LOGPROB = -1.0
+HALLUCINATIONS = re.compile(
+    r"sous-titr|amara\.org|merci d'avoir regard|abonnez-vous|"
+    r"merci de votre attention|^\W*(merci|bye)\W*$", re.IGNORECASE)
+# Noise reduction strength, and length of the noise sample.
+DENOISE = 0.9
+NOISE_SECONDS = 1.0
+# A message that is only a hesitation ("Hmm.", "Euh...") is not sent.
+FILLER = re.compile(r"\W*(?:h?m+|euh+|heu+|ah+|oh+|hein|bah|ben|bon)\W*",
+                    re.IGNORECASE)
+# Her name, as Whisper may write it.
+NAME = r"(?:alia|alya|aliya)"
+# A message that is only a farewell ("Au revoir Alia") ends /talk.
+FAREWELL = re.compile(
+    r"\W*(?:(?:bon|bien|alors)\W+)?(?:au revoir|bonne nuit|bye|salut|à plus"
+    r"|fin de l'écoute|arr[êe]te (?:l'écoute|d'écouter)|stop)"
+    rf"(?:\W+{NAME})?(?:\W+merci(?:\W+{NAME})?)?\W*", re.IGNORECASE)
+# A trailing "point" or "point final" also sends the message.
+SEND_WORD = re.compile(r"[\s,.;:!?…-]*\bpoint(?:\s+final)?\W*$",
+                       re.IGNORECASE)
+
+
+@contextmanager
+def silent_stderr() -> Iterator[None]:
+    """PortAudio prints CoreAudio errors (harmless with AirPods) straight
+    to the terminal, over the TUI: it is muted while the stream opens and
+    closes."""
+    saved, null = os.dup(2), os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 2)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(null)
+
+
+def microphones(skip: set[str]) -> list[tuple[int, str]]:
+    """The input devices to try, best first: the one ALIA_MIC names,
+    the Mac's own, the system's default. The device list is read again,
+    so that a device connected or gone since is seen."""
+    import sounddevice
+    with silent_stderr():
+        sounddevice._terminate()
+        sounddevice._initialize()
+    inputs = [(index, device["name"])
+              for index, device in enumerate(sounddevice.query_devices())
+              if device["max_input_channels"] > 0
+              and device["name"] not in skip]
+    wanted = os.environ.get(MIC_ENV, "").lower()
+    default = sounddevice.query_devices(kind="input")["name"]
+    return sorted(inputs, key=lambda item: (
+        not (wanted and wanted in item[1].lower()),
+        not BUILT_IN_MIC.search(item[1]),
+        item[1] != default))
+
+
+def headphones() -> bool:
+    """Whether the sound plays in headphones rather than speakers."""
+    import sounddevice
+    name = sounddevice.query_devices(kind="output")["name"]
+    return SPEAKERS.search(name) is None
+
+
+@cache
+def whisper_model() -> Any:
+    """Loaded once and warmed up, a few seconds (downloaded the first
+    time)."""
+    from faster_whisper import WhisperModel
+
+    from .speech import safe_progress_bars
+    safe_progress_bars()
+    model = WhisperModel(STT_MODEL, device="cpu", compute_type="int8")
+    import noisereduce  # noqa: F401
+    list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
+                          language=LANGUAGE, beam_size=BEAM_SIZE)[0])
+    return model
+
+
+def download_model() -> None:
+    """`make voice`: the transcription model."""
+    whisper_model()
+    print(f"ecoute Whisper {STT_MODEL} : prete")
+
+
+def split_send(text: str) -> tuple[str, bool]:
+    """The message without the final "point", and whether it was there."""
+    match = SEND_WORD.search(text)
+    if match is None:
+        return text, False
+    return text[:match.start()].strip(), True
+
+
+def denoised(audio: Any, noise: Any) -> Any:
+    """`audio` without the background noise heard in `noise`; as it is
+    without a sample of it (guessing the noise takes over a second)."""
+    if not len(noise):
+        return audio
+    import noisereduce
+    return noisereduce.reduce_noise(
+        y=audio, sr=SAMPLE_RATE, y_noise=noise, stationary=True,
+        prop_decrease=DENOISE).astype(np.float32)
+
+
+def transcribe(audio: Any) -> str:
+    segments, _ = whisper_model().transcribe(
+        audio, language=LANGUAGE, beam_size=BEAM_SIZE, initial_prompt=PROMPT,
+        condition_on_previous_text=False, vad_filter=False)
+    kept = [segment.text.strip() for segment in segments
+            if segment.no_speech_prob < MAX_NO_SPEECH
+            and segment.avg_logprob > MIN_LOGPROB
+            and not HALLUCINATIONS.search(segment.text)]
+    return " ".join(text for text in kept if text)
+
+
+class Listener:
+    """Microphone to text. One thread cuts the audio into pieces of
+    speech, never waiting; another transcribes the message they make, its
+    latest version only. `on_text` gets that text after each piece, and
+    whether the message is finished: silent for SEND_SILENCE_SECONDS and
+    transcribed up to its last piece. `state` is "loading", "listening",
+    "hearing", "transcribing", "paused" or "error" (then `error` says
+    why), `level` the loudness."""
+
+    def __init__(self, on_text: Callable[[str, bool], None]) -> None:
+        self.on_text = on_text
+        self.paused = False
+        # Set while alia speaks: speech then calls on_barge, to cut him.
+        self.barge_in = False
+        self.on_barge: Callable[[], None] | None = None
+        self.state = "loading"
+        self.level = 0.0
+        self.error = ""
+        self.stopping = threading.Event()
+        self.clearing = threading.Event()
+        self.blocks: queue.Queue[Any] = queue.Queue()
+        self.jobs: queue.Queue[tuple[int, int, Any, Any]] = queue.Queue()
+        self.lock = threading.Lock()
+        # Current message: id, pieces, last transcription (pieces, text).
+        self.mic = ""
+        self.silent_mics: set[str] = set()  # they sent only silence
+        self.message_id = 0
+        self.pieces = 0
+        self.heard: tuple[int, str] = (0, "")
+
+    def clear(self) -> None:
+        """Forget the message heard so far: it was sent."""
+        self.clearing.set()
+
+    def start(self) -> None:
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self) -> None:
+        self.stopping.set()
+
+    def run(self) -> None:
+        try:
+            whisper_model()
+            threading.Thread(target=self.transcribing, daemon=True).start()
+            while not self.stopping.is_set():
+                if self.paused:  # the microphone stays closed
+                    self.state, self.level = "paused", 0.0
+                    self.stopping.wait(0.05)
+                    continue
+                stream = self.open()
+                try:
+                    self.listen()
+                finally:
+                    with silent_stderr():
+                        stream.close()
+                    while not self.blocks.empty():
+                        self.blocks.get_nowait()
+        except Exception as error:  # noqa: BLE001
+            self.error = f"{type(error).__name__}: {error}"
+            self.state = "error"
+
+    def open(self) -> Any:
+        """Open the best microphone that opens at all."""
+        import sounddevice
+        for device, name in microphones(self.silent_mics):
+            try:
+                with silent_stderr():
+                    stream = sounddevice.InputStream(
+                        device=device, samplerate=SAMPLE_RATE, channels=1,
+                        dtype="float32",
+                        blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),
+                        callback=self.record)
+                    stream.start()
+            except Exception:  # noqa: BLE001, S112
+                continue
+            self.mic, self.state = name, "opening"
+            return stream
+        raise RuntimeError("aucun micro disponible")
+
+    def record(self, data: Any, frames: int, when: Any, status: Any) -> None:
+        self.blocks.put(data[:, 0].copy())
+
+    def transcribing(self) -> None:
+        """Transcribe the latest version of the message, skipping older
+        ones still waiting."""
+        while not self.stopping.is_set():
+            try:
+                job = self.jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            while not self.jobs.empty():
+                job = self.jobs.get_nowait()
+            message_id, pieces, audio, noise = job
+            text = transcribe(denoised(audio, noise))
+            with self.lock:
+                if message_id != self.message_id:
+                    continue
+                self.heard = (pieces, text)
+            if text and not self.paused:
+                self.on_text(text, False)
+
+    def new_message(self) -> None:
+        with self.lock:
+            self.message_id += 1
+            self.pieces = 0
+            self.heard = (0, "")
+
+    def listen(self) -> None:
+        """Cut the audio into pieces of speech; hand the message they make
+        to transcribing() after each one; send it once finished. Returns
+        when paused, for the microphone to be closed, or when it is silent
+        or gone, for another one to be opened."""
+        block = BLOCK_SECONDS
+        noise = MIN_LEVEL / NOISE_RATIO
+        gap = np.zeros(int(GAP_SECONDS * SAMPLE_RATE), dtype=np.float32)
+        preroll: list[Any] = []
+        quiet: list[Any] = []  # recent silence: the noise sample
+        piece: list[Any] = []
+        message: list[Any] = []  # the pieces of the message being said
+        loud = silent = 0
+        waited = 0               # silent blocks since the last piece
+        opened = heard = time.monotonic()
+        while not self.stopping.is_set():
+            try:
+                data = self.blocks.get(timeout=0.2)
+                heard = time.monotonic()
+            except queue.Empty:
+                data = None
+            if self.clearing.is_set():
+                self.clearing.clear()
+                message = []
+                self.new_message()
+            if self.paused:
+                if self.pieces:
+                    self.new_message()
+                self.state, self.level = "paused", 0.0
+                return
+            if time.monotonic() - heard > MIC_LOST_SECONDS:
+                return
+            if data is None:
+                continue
+            if self.state == "opening":
+                if not np.any(data):
+                    if time.monotonic() - opened > MIC_READY_SECONDS:
+                        self.silent_mics.add(self.mic)
+                        return
+                    continue
+                self.state = "listening"
+            level = float(np.sqrt(np.mean(data ** 2)))
+            self.level = level
+            barge = self.barge_in and not piece
+            threshold = max(MIN_LEVEL, noise * NOISE_RATIO)
+            speech = level > threshold * (BARGE_RATIO if barge else 1)
+            if not piece:
+                if not speech and not barge:
+                    noise = 0.95 * noise + 0.05 * level
+                    quiet = (quiet + [data])[-int(NOISE_SECONDS / block):]
+                preroll = (preroll + [data])[-int(PREROLL_SECONDS / block):]
+                loud = loud + 1 if speech else 0
+                waited = 0 if speech else waited + 1
+                pieces, text = self.heard
+                behind = pieces != self.pieces
+                self.state = ("interruptible" if barge else
+                              "transcribing" if behind else "listening")
+                if (self.pieces and not behind
+                        and waited * block >= SEND_SILENCE_SECONDS):
+                    if text:
+                        self.on_text(text, True)
+                    message = []
+                    self.new_message()
+                if loud >= (BARGE_BLOCKS if barge else START_BLOCKS):
+                    if barge and self.on_barge is not None:
+                        self.on_barge()
+                    piece, preroll, silent = preroll, [], 0
+                    self.state = "hearing"
+                continue
+            piece.append(data)
+            silent = 0 if speech else silent + 1
+            if (silent * block < END_SILENCE_SECONDS
+                    and len(piece) * block < MAX_PIECE_SECONDS):
+                continue
+            spoken = (len(piece) - silent) * block
+            audio, piece, loud = np.concatenate(piece), [], 0
+            if spoken < MIN_SPEECH_SECONDS:
+                continue
+            message += [audio, gap]
+            waited = silent
+            self.pieces += 1
+            sample = np.concatenate(quiet) if quiet else np.zeros(0)
+            self.jobs.put((self.message_id, self.pieces,
+                           np.concatenate(message), sample))

@@ -108,7 +108,12 @@ class SandboxNamespaceMixin:
         )
         persisted = {k: v for k, v in namespace.items() if k not in live_keys}
         try:
-            return self._save_namespace(persisted), ""
+            saved = self._save_namespace(persisted)
+            # Some objects pickle but never unpickle (a pypdf PdfReader
+            # recurses forever): saved as is, they would kill every next
+            # step at restore time.
+            dill.loads(saved)
+            return saved, ""
         except Exception:
             pickable = {
                 k: v for k, v in persisted.items() if self._can_pickle(v)
@@ -157,10 +162,10 @@ class SandboxNamespaceMixin:
             value: The candidate namespace value.
 
         Returns:
-            True if `dill.dumps` succeeds on it, False otherwise.
+            True if `dill.dumps`, then `dill.loads`, succeed on it.
         """
         try:
-            dill.dumps(value, recurse=True)
+            dill.loads(dill.dumps(value, recurse=True))
             return True
         except Exception:
             return False

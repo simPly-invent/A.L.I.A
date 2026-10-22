@@ -6,6 +6,24 @@ import re
 import shutil
 import sys
 import textwrap
+from typing import Any, Callable
+
+Listener = Callable[[str, dict[str, Any]], None]
+_listener: Listener | None = None
+
+
+def set_listener(listener: Listener | None) -> None:
+    """Send the events below to `listener` (the TUI) instead of printing."""
+    global _listener
+    _listener = listener
+
+
+def emit(kind: str, **data: Any) -> bool:
+    """Hand an event to the listener; False when there is none."""
+    if _listener is None:
+        return False
+    _listener(kind, data)
+    return True
 
 
 def err(msg: str) -> None:
@@ -19,27 +37,22 @@ def show_llm_debug(
     err(f"  reponse        : {text[:200]}")
 
 
-def show_key_rotation(index: int, total: int, model: str,
-                      status: int | str, detail: str = "") -> None:
-    reason = f" [{detail}]" if detail else ""
-    err(f"{status} rate limit{reason} -> token {index}/{total} sur {model}")
-
-
-def show_wait(status: int | str, seconds: float, model: str,
-              reason: str = "NO_FALLBACK") -> None:
-    err(f"{status} -> attente {seconds:.0f} s sur {model} ({reason})")
-
-
 def show_pause(seconds: float) -> None:
+    if emit("notice", text=f"tous les modeles indisponibles -> pause "
+            f"{seconds:.0f} s puis nouveau tour"):
+        return
     err(f"tous les modeles indisponibles -> pause {seconds:.0f} s "
         "puis nouveau tour")
 
 
 def show_switch(status: int | str, model: str, api_url: str) -> None:
-    err(f"{status} -> bascule sur {model} ({api_url})")
+    """Silent: the TUI only refreshes its status bar, /bench has the rest."""
+    emit("switch", status=status, model=model, api_url=api_url)
 
 
 def show_error(msg: str) -> None:
+    if emit("error", text=msg):
+        return
     err(msg)
 
 
@@ -63,6 +76,8 @@ def clip_lines(text: str, max_lines: int = MAX_SHOWN_LINES) -> str:
 
 def show_step(step: int, code: str, observation: str) -> None:
     """Print the code a chat step ran and the start of its observation."""
+    if emit("step", step=step, code=code, observation=observation):
+        return
     print(f"{DIM}--- step {step} ---")
     if code:
         print("\n".join(f"  > {line}" for line in code.splitlines()))
@@ -98,13 +113,25 @@ def wrap_answer(text: str, width: int = ANSWER_COLUMNS) -> str:
 
 def show_check(check: int, total: int) -> None:
     """Announce that the model is asked to verify its work."""
+    if emit("check", check=check, total=total):
+        return
     print(f"{DIM}--- verification {check}/{total}: le resultat "
           f"correspond-il a la demande ? ---{RESET}")
 
 
+def show_verify(round_: int, total: int, problems: list[str]) -> None:
+    """Announce that alia sends the answer back, and why."""
+    lines = [f"- {problem.splitlines()[0]}" for problem in problems]
+    text = (f"Controle {round_}/{total} : la reponse ne correspond pas aux "
+            "faits, retour a l'agent\n" + "\n".join(lines))
+    if emit("verify", text=text):
+        return
+    print(f"{DIM}--- {text} ---{RESET}")
+
+
 def show_answer(answer: str) -> None:
     width = min(ANSWER_COLUMNS, shutil.get_terminal_size().columns)
-    print(f"\n{GREEN}{BOLD}freecode{RESET}\n{wrap_answer(answer, width)}\n")
+    print(f"\n{GREEN}{BOLD}alia{RESET}\n{wrap_answer(answer, width)}\n")
 
 
 def show_diff(diff: str) -> None:

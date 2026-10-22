@@ -1,4 +1,4 @@
-"""freecode: interactive coding chat on a project directory.
+"""alia: interactive coding chat on a project directory.
 
 The model reaches the project through the workspace MCP server, from the
 sandbox; API keys are read from the environment, never from the command
@@ -7,8 +7,10 @@ line.
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 from agent import (
@@ -28,6 +30,7 @@ from schemas.tools.limits import (
     NETWORK_IMPORTS,
     WORKSPACE_MCP_SERVER,
 )
+from src import journal, speech
 from src.chat_session import ChatSession
 from src.display_func import (
     show_answer,
@@ -41,28 +44,41 @@ try:
 except ImportError:
     pass
 
+FORK_SAFETY_ENV = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
+VOICE_BAR_WIDTH = 30
+HISTORY_SHOWN = 15
 HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
 /check [on|off] verifie le resultat contre la demande avant de finir
-/diff [chemin] ce que freecode a modifie depuis le lancement
+/confirm [on|off] demande ton accord avant chaque etape de l'agent
+/commands [on|off] demande ton accord avant chaque commande systeme
+/allow [commande] liste ou ajoute une commande toujours autorisee
+/disallow commande retire une commande de la liste
+/diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
+/voice [on|off] bascule la voix : lit les reponses, sauf le code
+/diff [chemin] ce que alia a modifie depuis le lancement
+/undo          annule les modifications de fichiers du dernier tour
+/history [mot] conversations passees, ou celles contenant un mot
+/resume n      reprend la conversation n de /history
 /model [nom]   affiche ou change le modele
 /models        liste les modeles autorises
 /keys          position de la rotation des cles API par provider
 /tokens        tokens consommes et taille de l'historique
+/bench         rate limits par modele et modeles encore valides
 /clear         oublie la conversation
 /exit          quitte (ou Ctrl+D)
 Une ligne finissant par \\ continue sur la ligne suivante."""
 
 
 def parse_chat_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="freecode")
+    parser = argparse.ArgumentParser(prog="alia")
     parser.add_argument("--root", type=Path, default=Path.cwd(),
                         help="project directory (default: current one)")
     parser.add_argument("--model-name", default=None)
     parser.add_argument("--provider-url", default=None)
     parser.add_argument("--allow-shell", action="store_true",
-                        help="give the model a run_command tool")
+                        help="run system commands without asking")
     parser.add_argument("--no-tools", action="store_true",
                         help="start in chat mode")
     parser.add_argument("--restricted", action="store_true",
@@ -71,6 +87,13 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--no-network", action="store_true",
                         help="cut the sandbox from the internet and drop "
                              "the web tools")
+    parser.add_argument("--confirm", action="store_true",
+                        help="ask before running each step of the agent")
+    parser.add_argument("--no-voice", action="store_true",
+                        help="do not read the final answers aloud")
+    parser.add_argument("--plain", action="store_true",
+                        help="line-based interface instead of the "
+                             "full-screen one")
     args = parser.parse_args()
     if not args.root.is_dir():
         parser.error(f"--root: not a directory: {args.root}")
@@ -87,18 +110,34 @@ def parse_chat_args() -> argparse.Namespace:
 
 
 def workspace_command(root: Path, allow_shell: bool,
-                      allow_network: bool) -> str:
-    """Shell command starting the workspace MCP server on `root`."""
+                      allow_network: bool, restricted: bool = False) -> str:
+    """Shell command starting the workspace MCP server on `root`.
+
+    A restricted sandbox cannot start processes, so it does not get
+    run_code either, unless the shell was explicitly allowed. run_command
+    is always there: the user approves each command.
+    """
     command = (f"{shlex.quote(sys.executable)} "
                f"{shlex.quote(str(WORKSPACE_MCP_SERVER))} "
                f"--root {shlex.quote(str(root))}")
-    command += " --allow-shell" if allow_shell else ""
+    command += " --no-run-code" if restricted and not allow_shell else ""
     return command + ("" if allow_network else " --no-network")
+
+
+def use_project_python(root: Path) -> None:
+    """Put a Python with pytest first in PATH for the commands the agent
+    runs: the project's .venv when it has one, then alia's own Python.
+    Without it, `python` is missing and `pytest` is not installed."""
+    bins = [root / name / "bin" for name in (".venv", "venv")
+            if (root / name / "bin" / "python").exists()]
+    bins.append(Path(sys.executable).parent)
+    os.environ["PATH"] = os.pathsep.join(
+        [str(path) for path in bins] + [os.environ.get("PATH", "")])
 
 
 def sandbox_config(root: Path, allow_network: bool,
                    restricted: bool = False) -> SandboxConfig:
-    """Sandbox rooted at the directory freecode was started from."""
+    """Sandbox rooted at the directory alia was started from."""
     config = SandboxConfig(
         max_execution_time_seconds=CHAT_SANDBOX_TIMEOUT_SECONDS,
         allowed_directories=[str(root)],
@@ -111,13 +150,33 @@ def sandbox_config(root: Path, allow_network: bool,
     return config
 
 
-def read_message() -> str:
-    """Read one message; a trailing backslash continues the line."""
+def read_message(suggestion: str = "") -> str:
+    """Read one message; a trailing backslash continues the line, and a
+    lone ">" sends the suggestion."""
+    if suggestion:
+        print(f"\n  suggestion : {suggestion}  (> pour l'envoyer)")
     lines = [input("\n> ")]
+    if suggestion and lines[0].strip() == ">":
+        print(f"> {suggestion}")
+        return suggestion
     while lines[-1].endswith("\\"):
         lines[-1] = lines[-1][:-1]
         lines.append(input("... "))
     return "\n".join(lines).strip()
+
+
+def approve_step(code: str) -> str | None:
+    """Ask before running `code`: None runs it, a string refuses it."""
+    print("\n".join(f"  > {line}" for line in code.splitlines()))
+    try:
+        reply = input("executer ? [Entree = oui, t = toujours autoriser ces "
+                      "commandes, n = non, ou une consigne] ")
+    except EOFError:
+        return ""
+    reply = reply.strip()
+    if reply.lower() in ("", "o", "oui", "y", "yes"):
+        return None
+    return "" if reply.lower() in ("n", "non", "no") else reply
 
 
 def run_command(session: ChatSession, line: str) -> bool:
@@ -135,6 +194,59 @@ def run_command(session: ChatSession, line: str) -> bool:
         if arg in ("on", "off"):
             session.check_work = arg == "on"
         print(f"verification : {'on' if session.check_work else 'off'}")
+    elif name == "/confirm":
+        if arg in ("on", "off"):
+            session.confirm_steps = arg == "on"
+        print(f"confirmation : {'on' if session.confirm_steps else 'off'}")
+    elif name == "/commands":
+        if arg in ("on", "off"):
+            session.confirm_commands = arg == "on"
+        print(f"accord pour les commandes : "
+              f"{'on' if session.confirm_commands else 'off'}")
+    elif name == "/allow":
+        if arg:
+            added = session.allowlist.add(arg)
+            print(f"{arg} : {'autorisee' if added else 'deja autorisee'}")
+        else:
+            print("\n".join(session.allowlist.prefixes) or "(liste vide)")
+    elif name == "/disallow":
+        removed = session.allowlist.remove(arg)
+        print(f"{arg} : {'retiree' if removed else 'pas dans la liste'}")
+    elif name == "/diagnostics":
+        if arg in ("on", "off"):
+            session.diagnostics = arg == "on"
+        print(f"diagnostics : {'on' if session.diagnostics else 'off'}")
+    elif name == "/voice":
+        session.voice = (not session.voice if arg not in ("on", "off")
+                         else arg == "on")
+        if session.voice:
+            speech.warm_up()
+            wait_for_voice()
+        else:
+            speech.stop()
+        engine = speech.tts_command()
+        print(f"voix : {'on' if session.voice else 'off'} ({engine})"
+              if engine else "voix : aucune synthese vocale (say, espeak)")
+    elif name == "/history":
+        found = journal.conversations(arg)[:HISTORY_SHOWN]
+        for number, (_, data) in enumerate(found, 1):
+            print(f"{number:2}  {journal.summary(data)}")
+        if not found:
+            print("aucune conversation")
+    elif name == "/resume":
+        found = journal.conversations()[:HISTORY_SHOWN]
+        if (not arg.isdigit() or not 1 <= int(arg) <= len(found)
+                or session.journal is None):
+            show_error("/resume n : n d'une conversation de /history")
+        else:
+            turns = session.journal.resume(found[int(arg) - 1][0])
+            session.restore(turns)
+            for turn in turns:
+                print(f"\n> {turn['question']}")
+                show_answer(turn["answer"])
+            print(f"conversation reprise ({len(turns)} echanges)")
+    elif name == "/talk":
+        print("/talk : seulement dans l'interface plein ecran (sans --plain)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")
@@ -142,6 +254,8 @@ def run_command(session: ChatSession, line: str) -> bool:
             show_error(result.error)
         else:
             show_diff(result.stdout or "")
+    elif name == "/undo":
+        print(session.undo())
     elif name == "/model":
         if not arg:
             print(f"{session.conf.model_name} ({session.conf.api_url})")
@@ -159,6 +273,8 @@ def run_command(session: ChatSession, line: str) -> bool:
             index, total = session.rotator.position(provider.api_key_env)
             state = f"cle {index}/{total}" if total else "aucune cle"
             print(f"{provider.name:10} {state}")
+    elif name == "/bench":
+        print(session.bench())
     elif name == "/tokens":
         show_turn_stats(session.session_in, session.session_out,
                         session.conf.model_name, session.history_tokens())
@@ -170,13 +286,35 @@ def run_command(session: ChatSession, line: str) -> bool:
     return True
 
 
+def wait_for_voice() -> None:
+    """Show the voice warm-up as a bar until it is ready; Ctrl+C stops
+    waiting, the voice goes on loading."""
+    shown = False
+    try:
+        while (progress := speech.warming()) is not None:
+            fraction, step = progress
+            filled = round(fraction * VOICE_BAR_WIDTH)
+            print(f"\rvoix  [{'#' * filled}{'.' * (VOICE_BAR_WIDTH - filled)}]"
+                  f" {int(fraction * 100):3d}%  {step}\033[K", end="",
+                  flush=True)
+            shown = True
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    if shown:
+        print("\r\033[K", end="", flush=True)
+
+
 def repl(session: ChatSession) -> None:
     mode = "agent" if session.use_tools else "chat"
-    print(f"freecode sur {session.root} | {session.conf.model_name} | "
+    print(f"alia sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
+    wait_for_voice()
+    voice = speech.AnswerVoice(lambda: session.voice)
+    session.on_answer = voice.heard
     while True:
         try:
-            line = read_message()
+            line = read_message(session.suggestion)
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -186,17 +324,33 @@ def repl(session: ChatSession) -> None:
             if not run_command(session, line):
                 return
             continue
-        show_answer(session.turn(line))
+        speech.stop()
+        answer = session.turn(line)
+        show_answer(answer)
+        voice.done(answer, answer.startswith(("[provider error", "[turn ")))
         show_turn_stats(session.session_in, session.session_out,
                         session.conf.model_name, session.history_tokens())
 
 
+def move_old_data() -> None:
+    """Move the data kept under jarvis's former name to alia's, once."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser()
+    for base in (Path.home() / ".local" / "share", Path.home() / ".cache",
+                 config):
+        old, new = base / "jarvis", base / "alia"
+        if old.is_dir() and not new.exists():
+            old.rename(new)
+
+
 def main() -> None:
+    move_old_data()
     args = parse_chat_args()
     check_api_key()
+    use_project_python(args.root)
     sandbox = Sandbox(
         command_stdio=workspace_command(args.root, args.allow_shell,
-                                        not args.no_network),
+                                        not args.no_network,
+                                        args.restricted),
         config=sandbox_config(args.root, not args.no_network,
                               args.restricted),
     )
@@ -211,12 +365,40 @@ def main() -> None:
             max_output_tokens=CHAT_LIMITS["output"],
             max_wall_time_seconds=CHAT_LIMITS["wall_time"],
         )
-        repl(ChatSession(conf, args.root, use_tools=not args.no_tools))
+        session = ChatSession(conf, args.root, use_tools=not args.no_tools)
+        session.journal = journal.Journal(args.root)
+        session.confirm_steps = args.confirm
+        session.confirm_commands = not args.allow_shell
+        session.voice = not args.no_voice
+        if session.voice:
+            speech.warm_up()
+        if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            session.approve = approve_step
+            repl(session)
+        else:
+            from .tui import run_tui
+            run_tui(session)
     finally:
+        speech.stop()
         sandbox.close()
 
 
+def ensure_fork_safe() -> None:
+    """Restart once on macOS with the Objective-C fork check disabled.
+
+    The sandbox forks its workers; on macOS a forked child that touches a
+    system framework (proxy lookup, DNS) aborts unless this variable is
+    set when the process starts, so setting it later is not enough.
+    """
+    if (sys.platform == "darwin"
+            and os.environ.get(FORK_SAFETY_ENV) != "YES"):
+        os.environ[FORK_SAFETY_ENV] = "YES"
+        os.execv(sys.executable,
+                 [sys.executable, "-m", "agent_chat", *sys.argv[1:]])
+
+
 def entry() -> None:
+    ensure_fork_safe()
     run_cli(main)
 
 

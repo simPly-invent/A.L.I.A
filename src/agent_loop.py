@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
+from collections.abc import Callable
+from typing import TypeVar
 
 import httpx
 
-from llm import TokenRotator, make_llm, spec_for_model
+from llm import TokenRotator, UsageTracker, make_llm, spec_for_model
+from llm.registry import has_key
 from schemas import (
     STOP_SEQUENCES,
     AgentLoopConf,
@@ -27,30 +31,71 @@ from schemas.tools.limits import (
     LAST_CALL_STEPS,
     LAST_CALL_TOKEN_RATIO,
     BUDGET_MARGIN,
+    DOWN_DAILY_SECONDS,
+    DOWN_OTHER_SECONDS,
+    DOWN_SECONDS,
     MAX_RETRY_AFTER_SECONDS,
     MAX_WAITS,
     MAX_LIMITS_CHARS,
     MAX_LIST_CHARS,
+    MAX_LITERAL_CHARS,
     MAX_OBS_CHARS,
+    MAX_OLD_CODE_CHARS,
     MAX_EMPTY_RESPONSES,
     MAX_TOKENS_PER_REQUEST,
+    MAX_WAIT_WITH_FALLBACK_SECONDS,
     PAUSE_BEFORE_ABORT_SECONDS,
     FALLBACK_STATUSES,
+    INTERRUPT_POLL_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
 )
-from schemas.models_config import AUTHORIZED_LLM
+from schemas.models_config import AUTHORIZED_LLM, MODEL_RATE_LIMITS
 from schemas.tools.tools_agent import (
     DEBUG_FALLBACK,
     NO_FALLBACK,
+    echo_last_expression,
 )
 
 from .display_func import (
-    show_key_rotation,
     show_llm_debug,
     show_pause,
     show_switch,
-    show_wait,
 )
+
+T = TypeVar("T")
+
+
+def pause(seconds: float) -> None:
+    """time.sleep in short slices: an interruption raised in this thread
+    (Esc Esc in the TUI) is only delivered between two of them."""
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(left, INTERRUPT_POLL_SECONDS))
+
+
+def interruptible(call: Callable[[], T]) -> T:
+    """Run `call` in a helper thread and wait for it in short slices.
+
+    A thread blocked in a request cannot be interrupted until the request
+    returns, up to its whole timeout; waiting from here, the interruption
+    lands at once and the abandoned request ends on its own.
+    """
+    outcome: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            outcome["result"] = call()
+        except BaseException as error:  # noqa: BLE001  (re-raised below)
+            outcome["error"] = error
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(INTERRUPT_POLL_SECONDS)
+    if "error" in outcome:
+        raise outcome["error"]  # type: ignore[misc]
+    return outcome["result"]  # type: ignore[return-value]
+
 
 NO_CODE_MESSAGE = (
     "No valid code block was found in the model's response. "
@@ -105,10 +150,40 @@ def compact_manual(manual: str, max_chars: int = MAX_LIMITS_CHARS,
     return f"{limits}\n\n{tools}" if tools else limits
 
 
+STRING_LITERAL = re.compile(
+    r'("""|\'\'\')(.*?)\1|(["\'])((?:\\.|(?!\3)[^\\\n])*)\3', re.DOTALL)
+
+
+def shorten_code(text: str, max_literal: int = MAX_LITERAL_CHARS,
+                 max_chars: int = MAX_OLD_CODE_CHARS) -> str:
+    """An old step of the model, with its long strings elided.
+
+    The bulk of a step is the content it passed to write_file or
+    edit_file: the file is on disk, so the history only needs the call. The
+    Thought line comes first and survives the final cut.
+    """
+    def elide(match: re.Match) -> str:
+        quote = match.group(1) or match.group(3)
+        body = match.group(2) if match.group(1) else match.group(4)
+        if len(body) <= max_literal:
+            return match.group(0)
+        return f"{quote}<{len(body)} chars elided>{quote}"
+
+    text = STRING_LITERAL.sub(elide, text)
+    if len(text) > max_chars:
+        cut = len(text) - max_chars
+        text = f"{text[:max_chars]}\n[... {cut} chars truncated]"
+    return text
+
+
 def truncate_history(messages: list[dict],
                      last_iter: int = INTACT_TURNS,
                      max_obs_chars: int = MAX_OBS_CHARS) -> list[dict]:
-    """Keep the task and the last turns intact, shorten older observations."""
+    """Keep the task and the last turns intact, shorten older steps.
+
+    Older observations keep their first `max_obs_chars`; older model
+    steps keep their Thought and calls, without the long strings.
+    """
     task, rest = messages[0], messages[1:]
     kept = max(last_iter, 1) * 2
     older, recent = rest[:-kept], rest[-kept:]
@@ -123,6 +198,8 @@ def truncate_history(messages: list[dict],
                 "content": f"{text[:max_obs_chars]}\n[... {cut} chars "
                            "truncated]",
             }
+        elif message["role"] == "assistant":
+            message = {**message, "content": shorten_code(text)}
         view.append(message)
     return view + recent
 
@@ -147,9 +224,9 @@ def format_observation(result: ExecutionResult) -> str:
 
 RETRY_IN = re.compile(r"try again in (?:(\d+)m(?!s))?(?:([\d.]+)s|([\d.]+)ms)")
 RETRY_DELAY = re.compile(r'"retryDelay":\s*"([\d.]+)s"')
+DAILY_LIMIT = re.compile(r"per ?day|daily|\b(?:RPD|TPD)\b", re.I)
 LIMIT_KIND = re.compile(r"on ([\w ]+\((\w+)\)): Limit (\d+), Used (\d+), "
                         r"Requested (\d+)")
-ORGANIZATION = re.compile(r"organization `([^`]+)`")
 
 
 def retry_after(response: httpx.Response) -> float | None:
@@ -168,15 +245,12 @@ def retry_after(response: httpx.Response) -> float | None:
     return None
 
 
-def rate_limit_detail(response: httpx.Response) -> str:
-    """Which limit a 429 hit, e.g. ``TPM 5800+3000/6000 org_01ab``."""
-    parts = []
-    if match := LIMIT_KIND.search(response.text):
-        _, kind, limit, used, requested = match.groups()
-        parts.append(f"{kind} {used}+{requested}/{limit}")
-    if match := ORGANIZATION.search(response.text):
-        parts.append(match.group(1))
-    return " ".join(parts)
+def minute_limit(response: httpx.Response) -> tuple[str, int] | None:
+    """("rpm" | "tpm", limit) when a 429 names a per-minute limit."""
+    match = LIMIT_KIND.search(response.text)
+    if match is None or match.group(2).upper() not in ("RPM", "TPM"):
+        return None
+    return match.group(2).lower(), int(match.group(3))
 
 
 def request_too_large(response: httpx.Response) -> bool:
@@ -213,6 +287,15 @@ class AgentLoop:
         self.task = ""
         self.system_prompt = conf.system_prompt
         self.deadline_at = float("inf")
+        # Last x-ratelimit-* headers per key: {kind: (remaining, reset_at)}
+        self.quotas: dict[str, dict[str, tuple[int, float | None]]] = {}
+        self.usage = UsageTracker(MODEL_RATE_LIMITS)
+        # For /bench: 429s per model, and the models that gave up with
+        # their last status, until one of them answers again.
+        self.rate_limits: dict[str, int] = {}
+        self.down: dict[str, str] = {}
+        # When each model in `down` may be tried again (time.monotonic()).
+        self.down_until: dict[str, float] = {}
 
     def switch_model(self, model: str) -> None:
         """Replace the LLM, its model name and its URL together.
@@ -228,6 +311,30 @@ class AgentLoop:
         self.conf.model_name = model
         self.conf.api_url = self.conf.llm.api_url
 
+    def available_models(self) -> list[str]:
+        """The authorized models, minus those without a key and those
+        that failed and are not due to be tried again yet."""
+        now = time.monotonic()
+        for model, until in list(self.down_until.items()):
+            if until <= now:
+                del self.down_until[model]
+                self.down.pop(model, None)
+        return [model for model in AUTHORIZED_LLM
+                if model not in self.down_until
+                and has_key(spec_for_model(model))]
+
+    def mark_down(self, model: str, status: int | str,
+                  response: httpx.Response | None) -> None:
+        """Take `model` out of the list until its limit resets."""
+        self.down[model] = str(status)
+        seconds = DOWN_OTHER_SECONDS
+        if status == 429 and response is not None:
+            delay = retry_after(response) or 0.0
+            daily = DAILY_LIMIT.search(response.text) is not None
+            seconds = max(delay, DOWN_DAILY_SECONDS if daily
+                          else DOWN_SECONDS)
+        self.down_until[model] = time.monotonic() + seconds
+
     def time_left(self) -> float:
         """Seconds left before the deadline, output margin included."""
         return self.deadline_at - time.monotonic()
@@ -239,40 +346,130 @@ class AgentLoop:
         key_env = self.conf.llm.api_key_env
 
         if status == 429 and self.rotator.next_key(key_env):
-            detail = rate_limit_detail(response) if response else ""
-            show_key_rotation(*self.rotator.position(key_env), model, status,
-                              detail)
             return
 
         delay = retry_after(response) if response is not None else None
+        # Waiting only pays off when no other model can answer now.
+        # With the pause set to 0, the last model is not waited for either.
+        max_wait = (MAX_WAIT_WITH_FALLBACK_SECONDS
+                    if self.fallback_models or not PAUSE_BEFORE_ABORT_SECONDS
+                    else MAX_RETRY_AFTER_SECONDS)
         if (status == 429 and delay is not None
-                and delay <= MAX_RETRY_AFTER_SECONDS
+                and delay <= max_wait
                 and self.waits < MAX_WAITS and self.time_left() > delay):
             self.waits += 1
-            show_wait(status, delay, model, "Retry-After")
-            time.sleep(delay)
+            pause(delay)
             return
 
         if NO_FALLBACK and self.waits < MAX_WAITS:
             self.waits += 1
-            show_wait(status, WAIT_SECONDS, model)
-            time.sleep(min(WAIT_SECONDS, max(self.time_left(), 0)))
+            pause(min(WAIT_SECONDS, max(self.time_left(), 0)))
             self.rotator.reset_key(key_env)
             return
 
         self.exhausted.append(f"{model} ({status})")
+        self.mark_down(model, status, response)
+        self.fallback_models = [m for m in self.fallback_models
+                                if m in self.available_models()]
         if (not self.fallback_models and not NO_FALLBACK and not self.paused
+                and PAUSE_BEFORE_ABORT_SECONDS > 0
                 and self.time_left() > PAUSE_BEFORE_ABORT_SECONDS):
             self.paused = True
             show_pause(PAUSE_BEFORE_ABORT_SECONDS)
-            time.sleep(PAUSE_BEFORE_ABORT_SECONDS)
-            self.fallback_models = list(AUTHORIZED_LLM)
+            pause(PAUSE_BEFORE_ABORT_SECONDS)
+            self.fallback_models = (self.available_models()
+                                    or list(AUTHORIZED_LLM))
         if not self.fallback_models:
             raise NoModelAvailableError(self.exhausted)
         self.switch_model(self.fallback_models.pop(0))
         self.rotator.reset_key(self.conf.llm.api_key_env)
         self.handover = True
         show_switch(status, self.conf.model_name, self.conf.api_url)
+
+    def bench(self) -> str:
+        """Per model: 429s hit and state; then how many can still answer.
+
+        A model is valid when its provider has a key and it did not give
+        up (keys and waits exhausted) since it last answered.
+        """
+        width = max(len(model) for model in AUTHORIZED_LLM) + 2
+        lines = [f"{'modele':{width}}{'429':>5}  etat"]
+        valid = 0
+        for model in AUTHORIZED_LLM:
+            if not has_key(spec_for_model(model)):
+                state = "aucune cle"
+            elif model in self.down:
+                state = f"indisponible ({self.down[model]})"
+            else:
+                state = "ok"
+                valid += 1
+            if model == self.conf.model_name:
+                state += " (actif)"
+            lines.append(f"{model:{width}}"
+                         f"{self.rate_limits.get(model, 0):>5}  {state}")
+        lines.append(f"{valid}/{len(AUTHORIZED_LLM)} modeles valides")
+        return "\n".join(lines)
+
+    def key_id(self) -> str:
+        """The active key and model: limits are counted per key and model.
+        """
+        key_env = self.conf.llm.api_key_env
+        return (f"{key_env}#{self.rotator.position(key_env)[0]}"
+                f"|{self.conf.model_name}")
+
+    def request_tokens(self, view: list[dict]) -> int:
+        """Estimated input tokens of a request carrying `view`."""
+        return (len(self.system_prompt)
+                + sum(len(m["content"]) for m in view)) // CHARS_PER_TOKEN
+
+    def record_quota(self, result: LLMResult) -> None:
+        """Remember what the provider says is left for the active key."""
+        if not result.rate_limits:
+            return
+        now = time.monotonic()
+        self.quotas[self.key_id()] = {
+            kind: (remaining, now + reset if reset is not None else None)
+            for kind, (remaining, reset) in result.rate_limits.items()}
+
+    def quota_wait(self, needed: int) -> float:
+        """Seconds until the headers say the active key can take `needed`.
+
+        A token limit is short when it cannot hold the request's input; a
+        request limit when nothing is left. Only limits with a known reset
+        count: without one there is nothing to wait for.
+        """
+        quota = self.quotas.get(self.key_id())
+        if not quota:
+            return 0.0
+        now = time.monotonic()
+        wait = 0.0
+        for kind, (remaining, reset_at) in quota.items():
+            short = remaining < (needed if "tokens" in kind else 1)
+            if short and reset_at is not None and reset_at > now:
+                wait = max(wait, reset_at - now)
+        return wait
+
+    def anticipate_limits(self, view: list[dict]) -> None:
+        """Avoid a foreseeable 429: wait briefly or rotate the key.
+
+        Two sources: the provider's last x-ratelimit headers, and the local
+        count of the last minute against the known limits (for providers
+        that send no headers). A short wait is spent on the same key; a
+        long one (a daily limit) moves to the next key. With no other key
+        the request goes out and the usual 429 handling takes over.
+        """
+        needed = self.request_tokens(view)
+        wait = max(self.quota_wait(needed),
+                   self.usage.wait(self.key_id(), self.conf.model_name,
+                                   needed))
+        if wait <= 0:
+            return
+        key_env = self.conf.llm.api_key_env
+        if wait <= MAX_RETRY_AFTER_SECONDS and self.time_left() > wait:
+            pause(wait)
+            self.quotas.pop(self.key_id(), None)
+        else:
+            self.rotator.next_key(key_env)
 
     def ask_model(self, step: int, messages: list[dict], start: float,
                   used_in: int, used_out: int) -> tuple:
@@ -286,10 +483,15 @@ class AgentLoop:
         step_in = step_out = 0
         while True:
             self.check_budget(start, used_in + step_in, used_out + step_out)
+            self.anticipate_limits(view)
+            slot = self.key_id()
             try:
                 request_start = time.monotonic()
                 self.total_requests += 1
                 result = self.send(view, used_out + step_out)
+                self.record_quota(result)
+                self.usage.record(slot, result.input_tokens
+                                  + result.output_tokens)
                 elapsed_ms = (time.monotonic() - request_start) * 1000
                 step_in += result.input_tokens
                 step_out += result.output_tokens
@@ -304,10 +506,22 @@ class AgentLoop:
                 self.handover = False
                 self.paused = False
                 self.rotator.settle(self.conf.llm.api_key_env)
+                self.down.pop(self.conf.model_name, None)
+                self.down_until.pop(self.conf.model_name, None)
                 self.context += result.text
                 return result, step_in, step_out, retries, elapsed_ms
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
+                if status == 429:
+                    model = self.conf.model_name
+                    self.rate_limits[model] = (
+                        self.rate_limits.get(model, 0) + 1)
+                    self.usage.record(slot, 0)
+                    limit = minute_limit(error.response)
+                    if limit is not None:
+                        self.usage.learn(slot, *limit)
+                    else:
+                        self.usage.learn_from_usage(slot)
                 too_large = status == 413 or (
                     status == 429 and request_too_large(error.response))
                 if too_large and self.shrink_request(error.response, view):
@@ -333,10 +547,11 @@ class AgentLoop:
         if hasattr(self.conf.llm, "timeout"):
             self.conf.llm.timeout = min(REQUEST_TIMEOUT_SECONDS,
                                         self.time_left())
-        return self.conf.llm(
-            prompt, view, stop=STOP_SEQUENCES,
-            max_tokens=self.output_cap(used_out),
-        )
+        llm = self.conf.llm
+        max_tokens = self.output_cap(used_out)
+        return interruptible(lambda: llm(
+            prompt, view, stop=STOP_SEQUENCES, max_tokens=max_tokens,
+        ))
 
     def execute(self, text: str) -> tuple[str, str, str | None]:
         """Run the code found in `text`; return input, output, final answer.
@@ -344,7 +559,8 @@ class AgentLoop:
         extracted = extract_code(text)
         if extracted is None:
             return "", NO_CODE_MESSAGE, None
-        result = self.conf.sandbox.execute(extracted.code)
+        result = self.conf.sandbox.execute(
+            echo_last_expression(extracted.code))
         final_answer = result.final_answer
         if final_answer is not None:
             output = result.stdout or ""
@@ -375,13 +591,17 @@ class AgentLoop:
         Called when step `step` is about to be sent, so that step still
         counts as available.
         """
-        steps_left = self.conf.max_iterations - step + 1
+        max_steps = self.conf.max_iterations
+        steps_left = (None if max_steps is None
+                      else max_steps - step + 1)
         limit = self.conf.max_input_tokens
         low_tokens = (limit is not None
                       and used_in >= limit * LAST_CALL_TOKEN_RATIO)
-        if steps_left > LAST_CALL_STEPS and not low_tokens:
+        low_steps = steps_left is not None and steps_left <= LAST_CALL_STEPS
+        if not low_steps and not low_tokens:
             return ""
-        return "\n" + LAST_CALL_MESSAGE.format(left=steps_left)
+        left = steps_left if steps_left is not None else "a few"
+        return "\n" + LAST_CALL_MESSAGE.format(left=left)
 
     def shrink_request(self, response: httpx.Response,
                        view: list[dict]) -> bool:

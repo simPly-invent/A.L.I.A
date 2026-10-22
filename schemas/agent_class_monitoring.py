@@ -18,7 +18,7 @@ class AgentLoopConf:
             llm: LLMProtocol | None = None,
             sandbox: SandboxProtocol | None = None,
             system_prompt: str = SYSTEM_PROMPT,
-            max_iterations: int = CHAT_MAX_ITERATIONS,
+            max_iterations: int | None = CHAT_MAX_ITERATIONS,
             max_input_tokens: int | None = CHAT_MAX_INPUT_TOKENS,
             max_output_tokens: int | None = CHAT_MAX_OUTPUT_TOKENS,
             max_wall_time_seconds: float | None = CHAT_MAX_WALL_TIME_SECONDS,

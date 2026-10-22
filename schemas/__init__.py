@@ -21,10 +21,13 @@ from .tools.tools_agent import (
 from .tools.prompts import (
     CHECK_MESSAGE,
     END_CODE,
+    ALIA_GUARD,
+    ALIA_PERSONA,
     STOP_SEQUENCES,
     SYSTEM_PROMPT_CHAT,
     SYSTEM_PROMPT_CHAT_AGENT,
     VERIFIED,
+    VOICE_STYLE,
 )
 from .llm_result import LLMResult
 from .sandbox_config import SandboxConfig
@@ -53,7 +56,10 @@ __all__ = [
     "CHECK_MESSAGE",
     "SYSTEM_PROMPT_CHAT",
     "SYSTEM_PROMPT_CHAT_AGENT",
+    "ALIA_GUARD",
+    "ALIA_PERSONA",
     "END_CODE",
     "STOP_SEQUENCES",
     "VERIFIED",
+    "VOICE_STYLE",
 ]
