@@ -1,9 +1,9 @@
 #!/bin/sh
-# Installe alia : curl -fsSL https://raw.githubusercontent.com/simPly-invent/jarvis/main/install.sh | sh
+# Installe alia : curl -fsSL https://raw.githubusercontent.com/simPly-invent/A.L.I.A/main/install.sh | sh
 # Relancer la meme commande met a jour l'installation.
 set -eu
 
-REPO="${ALIA_REPO:-https://github.com/simPly-invent/jarvis.git}"
+REPO="${ALIA_REPO:-https://github.com/simPly-invent/A.L.I.A.git}"
 BRANCH="${ALIA_BRANCH:-main}"
 DIR="${ALIA_DIR:-$HOME/.alia}"
 BIN_DIR="$HOME/.local/bin"

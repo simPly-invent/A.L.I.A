@@ -1,5 +1,6 @@
 #!/bin/sh
-# Desinstalle alia : sh uninstall.sh (ou : curl -fsSL .../uninstall.sh | sh)
+# Desinstalle alia : sh uninstall.sh
+# (ou : curl -fsSL https://raw.githubusercontent.com/simPly-invent/A.L.I.A/main/uninstall.sh | sh)
 # La commande et l'alias sont toujours retires ; le reste (installation,
 # historique, voix, modeles) apres confirmation. --yes retire tout sans
 # demander. Le depot ou tu developpes n'est jamais touche.
