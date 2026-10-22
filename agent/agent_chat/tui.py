@@ -45,7 +45,7 @@ from schemas.tools.limits import (
     WATCH_QUIET_SECONDS,
     WATCH_RETRY_SECONDS,
 )
-from src import speech
+from src import listen, speech
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, set_listener
@@ -92,6 +92,7 @@ COMMANDS = [
     ("/disallow", "retire une commande toujours autorisee"),
     ("/diff", "ce que jarvis a modifie depuis le lancement"),
     ("/watch", "mentor : commente tes modifications en direct (on|off)"),
+    ("/talk", "conversation au micro : jarvis repond quand tu te tais (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
@@ -128,6 +129,18 @@ WATCH_SHOWN_FILES = 4
 ERROR_PREFIXES = ("[provider error", "[turn stopped", "[turn interrupted")
 SPINNER_WIDTH = 8
 VOICE_BAR_WIDTH = 40
+# /talk panel: label and color of each state of the microphone, and its
+# level meter (TALK_FULL_LEVEL fills it).
+TALK_STATES = {
+    "loading": ("chargement de l'ecoute", MUTED),
+    "listening": ("j'ecoute", SUCCESS),
+    "hearing": ("je t'entends", WARNING),
+    "transcribing": ("transcription", PRIMARY),
+    "paused": ("jarvis repond", MUTED),
+    "error": ("micro indisponible", ERROR),
+}
+TALK_LEVEL_WIDTH = 20
+TALK_FULL_LEVEL = 0.15
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
@@ -283,6 +296,7 @@ class PromptArea(Vertical):
             yield PromptInput(self)
             yield Static(classes="agentline")
         yield Static(classes="voiceload")
+        yield Static(classes="listening")
         with Horizontal(classes="hints"):
             yield Static(classes="hint-left")
             yield Static(classes="hint-right")
@@ -303,12 +317,18 @@ class PromptArea(Vertical):
         self.completion.display = False
         self.refresh_status()
 
-    def show_voice_loading(self, progress: tuple[float, str] | None) -> None:
-        """The voice warm-up bar in place of the prompt box, or the box
-        back once the voice is ready (progress None)."""
+    def show_overlay(self, progress: tuple[float, str] | None,
+                     listening: Text | None) -> None:
+        """In place of the prompt box: the voice warm-up bar while it
+        warms up (progress), else the /talk panel (listening), else
+        nothing, the box is back."""
         load = self.query_one(".voiceload", Static)
-        self.query_one(".box").display = progress is None
+        panel = self.query_one(".listening", Static)
         load.display = progress is not None
+        panel.display = progress is None and listening is not None
+        self.query_one(".box").display = not (load.display or panel.display)
+        if panel.display and listening is not None:
+            panel.update(listening)
         if progress is None:
             return
         fraction, step = progress
@@ -570,6 +590,8 @@ class JarvisApp(App[None]):
     PromptArea PromptInput .text-area--placeholder {{ color: {MUTED}; }}
     PromptArea PromptInput .text-area--cursor-line {{ background: {PANEL}; }}
     PromptArea .agentline {{ height: 1; margin-top: 1; }}
+    PromptArea .listening {{ height: auto; background: {PANEL}; padding: 1 2;
+                             display: none; border-left: outer {SUCCESS}; }}
     PromptArea .voiceload {{ height: auto; background: {PANEL}; padding: 1 2;
                              display: none; border-left: outer {PRIMARY}; }}
     PromptArea .hints {{ height: 1; margin-top: 1; }}
@@ -616,6 +638,7 @@ class JarvisApp(App[None]):
         Binding("pagedown", "scroll(1)", show=False),
         Binding("ctrl+n", "command('/new')", show=False),
         Binding("ctrl+w", "toggle_watch", show=False, priority=True),
+        Binding("ctrl+t", "command('/talk')", show=False, priority=True),
     ]
 
     def __init__(self, session: ChatSession) -> None:
@@ -630,8 +653,12 @@ class JarvisApp(App[None]):
         self.spinner_frame = 0
         self.word_offset = 0
         self.title_set = False
-        # The voice warm-up bar is shown in place of the prompt box.
-        self.voice_loading = False
+        # Shown in place of the prompt box: the voice warm-up bar, or the
+        # /talk panel while the microphone listens (talk, the transcript of
+        # the message being said in talk_text).
+        self.overlay = False
+        self.talk: listen.Listener | None = None
+        self.talk_text = ""
         self.main_thread = threading.get_ident()
         # Mentor panel: set to stop its thread; watch_turn_done asks it for
         # the summary of the agent's turn that just ended.
@@ -683,6 +710,8 @@ class JarvisApp(App[None]):
 
     def on_unmount(self) -> None:
         set_listener(None)
+        if self.talk is not None:
+            self.talk.stop()
         if self.watch_stop is not None:
             self.watch_stop.set()
 
@@ -786,26 +815,88 @@ class JarvisApp(App[None]):
         return text
 
     def tick(self) -> None:
-        self.refresh_voice_loading()
+        self.spinner_frame += 1
+        self.refresh_overlay()
         if not self.busy:
             return
-        self.spinner_frame += 1
         hint = self.busy_hint()
         for area in self.query(PromptArea):
             area.query_one(".hint-left", Static).update(hint)
 
-    def refresh_voice_loading(self) -> None:
-        """Bar while the voice warms up, the prompt back once it is ready."""
+    def refresh_overlay(self) -> None:
+        """Warm-up bar or /talk panel in place of the prompt, the prompt
+        back after them; the microphone is muted while jarvis thinks,
+        speaks or its voice warms up."""
         progress = speech.warming()
-        if progress is None and not self.voice_loading:
+        talk = self.talk
+        if talk is not None:
+            talk.paused = (self.busy or speech.speaking()
+                           or progress is not None)
+            if talk.state == "error":
+                self.notify(f"micro : {talk.error}", severity="error")
+                self.set_talk(False)
+                talk = None
+        if progress is None and talk is None and not self.overlay:
             return
-        done = self.voice_loading and progress is None
-        self.voice_loading = progress is not None
+        listening = self.talk_view(talk) if talk is not None else None
+        done = self.overlay and progress is None and talk is None
+        self.overlay = progress is not None or talk is not None
         for area in self.query(PromptArea):
-            area.show_voice_loading(progress)
+            area.show_overlay(progress, listening)
         if done:
             prompt = "#session-prompt" if self.in_session else "#home-prompt"
             self.query_one(prompt, PromptArea).input.focus()
+
+    def talk_view(self, talk: listen.Listener) -> Text:
+        """The /talk panel: state, microphone level, transcript, keys."""
+        state = "paused" if talk.paused else talk.state
+        label, color = TALK_STATES[state]
+        view = Text()
+        blink = self.spinner_frame // 6 % 2 == 0 or state != "hearing"
+        view.append("● " if blink else "  ", style=color)
+        view.append(label, style=f"bold {color}")
+        filled = min(TALK_LEVEL_WIDTH, round(talk.level / TALK_FULL_LEVEL
+                                             * TALK_LEVEL_WIDTH))
+        view.append("   ")
+        view.append("▮" * filled, style=color)
+        view.append("▯" * (TALK_LEVEL_WIDTH - filled), style=SUBTLE)
+        if self.talk_text:
+            view.append(f"\n\n{self.talk_text}", style=TEXT)
+        else:
+            view.append("\n\nparle, jarvis repond quand tu te tais",
+                        style=MUTED)
+        view.append("\n\n")
+        view.append_text(keys_hint(("ctrl+t", "quitter l'ecoute"),
+                                   ("ctrl+p", "commands")))
+        return view
+
+    def set_talk(self, on: bool) -> None:
+        """Start or stop listening to the microphone (/talk)."""
+        if on and self.talk is None:
+            self.talk_text = ""
+            self.talk = listen.Listener(
+                lambda text, finished: self.call_from_thread(
+                    self.heard, text, finished))
+            self.talk.start()
+        elif not on and self.talk is not None:
+            self.talk.stop()
+            self.talk = None
+        self.refresh_overlay()
+
+    def heard(self, text: str, finished: bool) -> None:
+        """The message said so far in /talk, transcribed again after each
+        pause; sent once the speaker is silent (finished), or ends it with
+        "point" (taken off)."""
+        if self.talk is None or self.busy:
+            return
+        message, send = listen.split_send(text)
+        self.talk_text = message if send else text
+        if send or finished:
+            message = message if send else text
+            self.talk_text = ""
+            self.talk.clear()
+            if message:
+                self.start_turn(message)
 
     # -- input ------------------------------------------------------------
 
@@ -832,6 +923,12 @@ class JarvisApp(App[None]):
         arg = arg.strip()
         if name == "/exit":
             self.exit()
+            return
+        if name == "/talk":
+            on = self.talk is None if arg not in ("on", "off") else arg == "on"
+            self.set_talk(on)
+            self.notify("ecoute : on, jarvis repond quand tu te tais" if on
+                        else "ecoute : off")
             return
         if self.busy:
             self.notify("attends la fin du tour (esc pour interrompre)",

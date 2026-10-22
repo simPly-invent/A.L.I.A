@@ -27,7 +27,7 @@ The pieces can be run on their own:
 ```bash
 make keys           # (re)enter the API keys, stored in .env (chmod 600)
 make alias          # add or update the `jarvis` alias in ~/.zshrc
-make voice          # download the French voices that read the answers (~75 MB, ~2 GB more on Apple Silicon)
+make voice          # download the voices reading the answers and Whisper for /talk (~600 MB, ~2 GB more on Apple Silicon)
 ```
 
 `make keys` asks for every `*_API_KEY` of `.env.example` (Groq, Gemini,
@@ -63,6 +63,7 @@ In the chat:
 | `/disallow command` | remove a command from that list |
 | `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
 | `/voice [on\|off]` | read the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). On Apple Silicon the voice is XTTS-v2's "Damien Black" on the GPU (about 2 GB, non-commercial CPML license): it warms up for about a minute at startup and after `/voice on`, a bar replacing the prompt meanwhile, and `/voice off` frees it. Elsewhere, or with `JARVIS_TTS=piper`, Piper's French "pierre". `make voice` downloads them; without either, `say` on macOS (Thomas, or `JARVIS_VOICE`), `espeak` elsewhere |
+| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for 2 seconds (`SEND_SILENCE_SECONDS`). The microphone is muted while jarvis thinks and speaks. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
 | `/model [name]`| show or change the model                            |
 | `/models`      | list the allowed models                             |
 | `/keys`        | API key rotation per provider                       |

@@ -51,9 +51,11 @@ alias:
 
 # French voices reading the answers, named in src/speech.py: Piper
 # everywhere (about 75 MB), XTTS too on Apple Silicon (about 2 GB,
-# non-commercial). jarvis downloads them itself otherwise, on first use.
+# non-commercial); and Whisper, transcribing /talk (src/listen.py, about
+# 500 MB). jarvis downloads them itself otherwise, on first use.
 voice:
-	@uv run python -c "from src import speech; speech.download_voices()"
+	@uv run python -c "from src import listen, speech; \
+		speech.download_voices(); listen.download_model()"
 
 
 banner:

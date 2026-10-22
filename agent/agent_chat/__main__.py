@@ -224,6 +224,8 @@ def run_command(session: ChatSession, line: str) -> bool:
         engine = speech.tts_command()
         print(f"voix : {'on' if session.voice else 'off'} ({engine})"
               if engine else "voix : aucune synthese vocale (say, espeak)")
+    elif name == "/talk":
+        print("/talk : seulement dans l'interface plein ecran (sans --plain)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")

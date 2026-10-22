@@ -30,7 +30,7 @@ import threading
 import time
 import warnings
 import wave
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -123,6 +123,9 @@ _lock = threading.Lock()
 _player: subprocess.Popen[bytes] | None = None
 # Bumped by stop(): a Piper thread of an older answer stops on its own.
 _generation = 0
+# Readings in progress, synthesis included: /talk mutes the microphone
+# meanwhile, so that jarvis does not hear itself.
+_reading = 0
 
 
 def tts_command() -> str | None:
@@ -203,10 +206,20 @@ _xtts: dict[str, Any] = {"model": None, "speaker": None, "step": None,
 _xtts_lock = threading.Lock()
 
 
+def safe_progress_bars() -> None:
+    """Downloads show tqdm progress bars, and tqdm's default lock starts
+    a multiprocessing helper, which needs a real stderr: inside the TUI
+    (Textual replaces stderr) that fails with "bad value(s) in
+    fds_to_keep". A plain thread lock avoids it."""
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    from tqdm import tqdm
+    tqdm.set_lock(threading.RLock())
+
+
 def quiet_libraries() -> None:
     """Keep PyTorch, transformers and Hugging Face off the terminal."""
+    safe_progress_bars()
     os.environ.setdefault("COQUI_TOS_AGREED", "1")  # non-commercial CPML
-    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     warnings.filterwarnings("ignore")
@@ -529,19 +542,37 @@ def read_aloud(engine: str, text: str, generation: int) -> None:
                 return
 
 
+def speaking() -> bool:
+    """Whether an answer is being synthesized or read aloud."""
+    return _reading > 0
+
+
+def reading(target: Callable[..., Any], *args: Any) -> None:
+    global _reading
+    try:
+        target(*args)
+    finally:
+        with _lock:
+            _reading -= 1
+
+
 def speak(answer: str) -> bool:
     """Start reading `answer` in the background; False if nothing is read."""
+    global _reading
     command = tts_command()
     text = spoken_text(answer)
     if command is None or not text:
         return False
     stop()
     generation = _generation
+    with _lock:
+        _reading += 1
     if command in ("xtts", "piper"):
-        threading.Thread(target=read_aloud, args=(command, text, generation),
-                         daemon=True).start()
+        threading.Thread(target=reading, daemon=True, args=(
+            read_aloud, command, text, generation)).start()
     else:
-        threading.Thread(target=play, daemon=True, args=(
+        threading.Thread(target=reading, daemon=True, args=(
+            play,
             [command, *voice_args(command),
              PAUSE_MARKS.sub(" ", text)], generation)).start()
     return True
