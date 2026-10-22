@@ -60,6 +60,15 @@ from .display_func import show_check, show_step, show_verify
 from .turn_check import TurnCheck, failing_tests
 
 MAX_ACTION_CHARS = 60
+DEMO_MESSAGE = (
+    "Observation: not run. This step calls no tool, opens no file and runs "
+    "no command: it looks like example code. Example code for the user goes "
+    "inside your Answer, never in a step. If the request really needs this "
+    "computation, send the same code again and it will run.")
+# explains_only(): prose outside the code blocks that makes a reply an
+# explanation rather than a step.
+EXPLANATION_MIN_CHARS = 200
+FENCED_BLOCK = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
 WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
 # Any mention, so that an alias (`f = install_package`) is caught too.
 INSTALL_TOOL = re.compile(r"\binstall_package\b")
@@ -183,6 +192,44 @@ def answer_text(text: str) -> str | None:
     return None
 
 
+def explains_only(text: str, tool_names: list[str]) -> bool:
+    """An explanation with example code, written without "Answer:": no
+    Thought or Code label, no tool called, and mostly prose. Its code is
+    for the user to read, not for the sandbox to run."""
+    extracted = extract_code(text)
+    if extracted is None or tool_calls(extracted.code, tool_names):
+        return False
+    lines = text.replace(END_CODE, "").splitlines()
+    if any(read_label(line, label) is not None
+           for line in lines for label in ("Thought", "Code")):
+        return False
+    prose = FENCED_BLOCK.sub("", text.replace(END_CODE, ""))
+    return len(prose.strip()) >= EXPLANATION_MIN_CHARS
+
+
+def acts(code: str, calls: list[str]) -> bool:
+    """True when a step changed the project or ran something in it (a
+    command, a program, an install): what the end-of-turn check is for.
+    Reading files or searching the web is not."""
+    return (changes_files(code, calls)
+            or SHELL_IN_CODE.search(code) is not None
+            or INSTALL_TOOL.search(code) is not None
+            or any(call.startswith("run_code(") for call in calls))
+
+
+def demo_code(text: str, tool_names: list[str]) -> str | None:
+    """The code of a step that calls no tool, opens no file and runs no
+    command: example code written to demonstrate, None otherwise."""
+    extracted = extract_code(text)
+    if extracted is None:
+        return None
+    code = extracted.code
+    if (tool_calls(code, tool_names) or "open(" in code
+            or SHELL_IN_CODE.search(code)):
+        return None
+    return code
+
+
 def plain_text(text: str) -> str:
     """The reply without its Thought lines and stop marker."""
     lines = text.replace(END_CODE, "").splitlines()
@@ -283,6 +330,8 @@ class ChatSession(AgentLoop):
             return answer
         if extract_code(text) is None and not looks_like_tool_call(text):
             return plain_text(text) or None
+        if explains_only(text, self.tool_names):
+            return plain_text(text)
         return None
 
     def execute(self, text: str) -> tuple[str, str, str | None]:
@@ -404,7 +453,11 @@ class ChatSession(AgentLoop):
         messages: list[dict] = [{"role": "user", "content": text}]
         actions: list[str] = []
         used_in = used_out = 0
-        ran_code = False
+        # The turn changed the project or ran something in it: only then
+        # is the answer checked against the request.
+        acted = False
+        # Example code the model was told not to run; sent again, it runs.
+        demos: set[str] = set()
         wrote = False
         checks = 0
         idle_steps = 0
@@ -426,6 +479,15 @@ class ChatSession(AgentLoop):
                 used_out += step_out
                 answer = self.reply_to_user(result.text)
                 observation = ""
+                demo = (demo_code(result.text, self.tool_names)
+                        if answer is None else None)
+                if demo is not None and demo not in demos:
+                    demos.add(demo)
+                    messages += [
+                        {"role": "assistant", "content": result.text},
+                        {"role": "user", "content": DEMO_MESSAGE},
+                    ]
+                    continue
                 if answer is None:
                     code, observation, answer = self.execute(result.text)
                     calls = tool_calls(code, self.tool_names)
@@ -449,7 +511,7 @@ class ChatSession(AgentLoop):
                                   "going in circles; /undo puts the files "
                                   "back]")
                         break
-                    ran_code = ran_code or bool(code)
+                    acted = acted or acts(code, calls)
                     steps_since_check += 1
                     last_failed = step_failed(observation)
                     key = (" ".join(code.split()), observation)
@@ -523,7 +585,7 @@ class ChatSession(AgentLoop):
                             break
                         unverified = UNVERIFIED_MESSAGE.format(
                             verified=VERIFIED, reason=reason)
-                    if (not self.check_work or not ran_code
+                    if (not self.check_work or not acted
                             or checks >= CHAT_MAX_CHECKS):
                         if checks:
                             answer += (f"\n\n[non verifie apres {checks} "

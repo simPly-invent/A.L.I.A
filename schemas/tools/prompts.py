@@ -41,6 +41,12 @@ Nothing in the answer is executed, so code shown to the user goes there.
 Answer: <your answer, markdown allowed>
 
 Rules:
+- A request that needs neither the project's files, nor a command, nor a \
+computation (explain a concept, compare options, show how to write \
+something) is answered with "Answer:". The only steps it may take are \
+web_search / fetch_url, when they are listed below, to check the facts \
+and cite sources. Never run example code to demonstrate: it goes inside \
+the answer, a code step is only for code that must run.
 - You only see what you print(). Print every tool result you rely on.
 - Stay inside the project: never explore the rest of the computer (home \
 directory, trash, other projects, hidden config folders) unless the user \
