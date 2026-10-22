@@ -34,6 +34,7 @@ The pieces can be run on their own:
 make keys           # (re)enter the API keys, stored in .env (chmod 600)
 make alias          # add or update the `alia` alias in ~/.zshrc
 make voice          # download the voices reading the answers and Whisper for /talk (~600 MB, ~2 GB more on Apple Silicon)
+sh uninstall.sh     # remove the command and the alias; asks before removing the install, history, voices and models (--yes: all)
 ```
 
 `make keys` asks for every `*_API_KEY` of `.env.example` (Groq, Gemini,
