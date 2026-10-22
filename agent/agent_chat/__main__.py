@@ -1,4 +1,4 @@
-"""jarvis: interactive coding chat on a project directory.
+"""alia: interactive coding chat on a project directory.
 
 The model reaches the project through the workspace MCP server, from the
 sandbox; API keys are read from the environment, never from the command
@@ -57,7 +57,7 @@ HELP = """\
 /disallow commande retire une commande de la liste
 /diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
 /voice [on|off] bascule la voix : lit les reponses, sauf le code
-/diff [chemin] ce que jarvis a modifie depuis le lancement
+/diff [chemin] ce que alia a modifie depuis le lancement
 /undo          annule les modifications de fichiers du dernier tour
 /history [mot] conversations passees, ou celles contenant un mot
 /resume n      reprend la conversation n de /history
@@ -72,7 +72,7 @@ Une ligne finissant par \\ continue sur la ligne suivante."""
 
 
 def parse_chat_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="jarvis")
+    parser = argparse.ArgumentParser(prog="alia")
     parser.add_argument("--root", type=Path, default=Path.cwd(),
                         help="project directory (default: current one)")
     parser.add_argument("--model-name", default=None)
@@ -126,7 +126,7 @@ def workspace_command(root: Path, allow_shell: bool,
 
 def use_project_python(root: Path) -> None:
     """Put a Python with pytest first in PATH for the commands the agent
-    runs: the project's .venv when it has one, then jarvis's own Python.
+    runs: the project's .venv when it has one, then alia's own Python.
     Without it, `python` is missing and `pytest` is not installed."""
     bins = [root / name / "bin" for name in (".venv", "venv")
             if (root / name / "bin" / "python").exists()]
@@ -137,7 +137,7 @@ def use_project_python(root: Path) -> None:
 
 def sandbox_config(root: Path, allow_network: bool,
                    restricted: bool = False) -> SandboxConfig:
-    """Sandbox rooted at the directory jarvis was started from."""
+    """Sandbox rooted at the directory alia was started from."""
     config = SandboxConfig(
         max_execution_time_seconds=CHAT_SANDBOX_TIMEOUT_SECONDS,
         allowed_directories=[str(root)],
@@ -307,7 +307,7 @@ def wait_for_voice() -> None:
 
 def repl(session: ChatSession) -> None:
     mode = "agent" if session.use_tools else "chat"
-    print(f"jarvis sur {session.root} | {session.conf.model_name} | "
+    print(f"alia sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
     voice = speech.AnswerVoice(lambda: session.voice)
@@ -332,7 +332,18 @@ def repl(session: ChatSession) -> None:
                         session.conf.model_name, session.history_tokens())
 
 
+def move_old_data() -> None:
+    """Move the data kept under jarvis's former name to alia's, once."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser()
+    for base in (Path.home() / ".local" / "share", Path.home() / ".cache",
+                 config):
+        old, new = base / "jarvis", base / "alia"
+        if old.is_dir() and not new.exists():
+            old.rename(new)
+
+
 def main() -> None:
+    move_old_data()
     args = parse_chat_args()
     check_api_key()
     use_project_python(args.root)

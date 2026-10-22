@@ -1,7 +1,7 @@
-"""Full-screen interface of jarvis: a holographic HUD, cyan on night blue.
+"""Full-screen interface of alia: a holographic HUD, cyan on night blue.
 
 A home screen (the arc reactor, the name, the prompt) turns into a session
-view on the first message: a frame titled J.A.R.V.I.S with its live state
+view on the first message: a frame titled A.L.I.A with its live state
 (online, thinking, speaking, listening), the session title and tokens, the
 conversation, the prompt box, and a footer with the project, the provider
 and the voice. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
@@ -75,7 +75,8 @@ AGENTS = {True: ("Build", PRIMARY), False: ("Chat", ACCENT)}
 
 # The arc reactor: rays around a core, three lines.
 REACTOR = (" ╲ │ ╱ ", "──", " ◉ ", "──", " ╱ │ ╲ ")
-NAME = "J · A · R · V · I · S"
+NAME = "A · L · I · A"
+MOTTO = "assistante logicielle intelligente et attentive"
 
 COMMANDS = [
     ("/new", "nouvelle session"),
@@ -90,7 +91,7 @@ COMMANDS = [
     ("/voice", "voix on/off : lit les réponses à voix haute, sauf le code"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
-    ("/diff", "ce que jarvis a modifie depuis le lancement"),
+    ("/diff", "ce que alia a modifie depuis le lancement"),
     ("/watch", "mentor : commente tes modifications en direct (on|off)"),
     ("/talk", "conversation au micro, reponse quand tu te tais (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
@@ -114,7 +115,7 @@ TIPS = [
     ("Tab", " pour basculer entre les agents Build et Chat"),
     ("Ctrl+P", " ouvre la palette de commandes"),
     ("/models", " pour changer de modele"),
-    ("/diff", " montre ce que jarvis a modifie"),
+    ("/diff", " montre ce que alia a modifie"),
     ("Shift+Enter", " ou Ctrl+J insere une nouvelle ligne"),
     ("Esc Esc", " interrompt le tour en cours"),
     ("Ctrl+W", " ouvre le mentor qui commente tes modifications"),
@@ -138,8 +139,8 @@ TALK_STATES = {
     "listening": ("j'écoute", SUCCESS),
     "hearing": ("je t'entends", WARNING),
     "transcribing": ("transcription", PRIMARY),
-    "paused": ("jarvis répond", MUTED),
-    "interruptible": ("jarvis parle, parle pour l'interrompre", ACCENT),
+    "paused": ("alia répond", MUTED),
+    "interruptible": ("alia parle, parle pour l'interrompre", ACCENT),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
@@ -150,7 +151,7 @@ REVEAL_PACE = 0.85
 HISTORY_SHOWN = 15
 # Spoken when /talk starts.
 TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
-# Spoken when /talk ends on a farewell ("Au revoir Jarvis").
+# Spoken when /talk ends on a farewell ("Au revoir Alia").
 TALK_FAREWELL = "Au revoir, monsieur."
 TALK_FULL_LEVEL = 0.15
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
@@ -194,7 +195,7 @@ def logo() -> Text:
         text.append_text(line)
         text.append("\n")
     text.append(f"\n{NAME}\n", style=f"bold {PRIMARY}")
-    text.append("─── assistant personnel · en ligne ───", style=MUTED)
+    text.append(f"─── {MOTTO} ───", style=MUTED)
     return text
 
 
@@ -285,7 +286,7 @@ class PromptInput(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         area = self.area
-        app: JarvisApp = self.app  # type: ignore[assignment]
+        app: AliaApp = self.app  # type: ignore[assignment]
         key = event.key
         handled = True
         if area.completing and key in ("up", "down"):
@@ -388,7 +389,7 @@ class PromptArea(Vertical):
         load.update(bar)
 
     def refresh_status(self) -> None:
-        app: JarvisApp = self.app  # type: ignore[assignment]
+        app: AliaApp = self.app  # type: ignore[assignment]
         session = app.session
         name, color = AGENTS[session.use_tools]
         line = Text()
@@ -596,8 +597,8 @@ class WatchPanel(Vertical):
         notes.scroll_end(animate=False)
 
 
-class JarvisApp(App[None]):
-    """The jarvis TUI."""
+class AliaApp(App[None]):
+    """The alia TUI."""
 
     CSS = f"""
     Screen {{ background: {BACKGROUND}; color: {TEXT}; layers: base; }}
@@ -840,7 +841,7 @@ class JarvisApp(App[None]):
         if not frames:
             return
         frame = frames.first()
-        frame.border_title = "J.A.R.V.I.S"
+        frame.border_title = "A.L.I.A"
         talk = self.talk
         state = ("◉ parle" if speech.speaking() else
                  "◉ réfléchit" if self.busy else
@@ -913,7 +914,7 @@ class JarvisApp(App[None]):
 
     def refresh_overlay(self) -> None:
         """Warm-up bar or /talk panel in place of the prompt, the prompt
-        back after them; the microphone is muted while jarvis thinks,
+        back after them; the microphone is muted while alia thinks,
         speaks or its voice warms up."""
         progress = speech.warming()
         talk = self.talk
@@ -963,7 +964,7 @@ class JarvisApp(App[None]):
         if self.talk_text:
             view.append(self.talk_text, style=TEXT)
         else:
-            view.append("parle, jarvis répond quand tu te tais",
+            view.append("parle, alia répond quand tu te tais",
                         style=MUTED)
         view.append("\n\n")
         view.append_text(keys_hint(("ctrl+t", "quitter l'écoute"),
@@ -988,7 +989,7 @@ class JarvisApp(App[None]):
         self.refresh_overlay()
 
     def barge(self) -> None:
-        """The user speaks over jarvis: he stops reading and, if he was
+        """The user speaks over alia: he stops reading and, if he was
         still writing, his turn ends; what he said stays shown."""
         if not speech.speaking():
             return
@@ -1032,7 +1033,7 @@ class JarvisApp(App[None]):
             self.action_command(text)
             return
         if self.busy:
-            self.notify("jarvis travaille encore (esc pour interrompre)",
+            self.notify("alia travaille encore (esc pour interrompre)",
                         severity="warning")
             return
         self.start_turn(text)
@@ -1047,7 +1048,7 @@ class JarvisApp(App[None]):
         if name == "/talk":
             on = self.talk is None if arg not in ("on", "off") else arg == "on"
             self.set_talk(on)
-            self.notify("écoute : on, jarvis répond quand tu te tais" if on
+            self.notify("écoute : on, alia répond quand tu te tais" if on
                         else "écoute : off")
             return
         if self.busy:
@@ -1512,7 +1513,7 @@ class JarvisApp(App[None]):
 
     @work(thread=True, group="watch", exit_on_error=False)
     def watch_loop(self, stop: threading.Event) -> None:
-        """Run the mentor; an unexpected error stops it, never jarvis."""
+        """Run the mentor; an unexpected error stops it, never alia."""
         try:
             self.mentor(stop)
         except Exception as error:  # noqa: BLE001
@@ -1644,7 +1645,7 @@ class JarvisApp(App[None]):
 
 def run_tui(session: ChatSession) -> None:
     try:
-        JarvisApp(session).run()
+        AliaApp(session).run()
     finally:
         # A Ctrl+C during shutdown skips on_unmount: errors raised after
         # must go to the terminal, not to a TUI with no widget left.

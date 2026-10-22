@@ -120,7 +120,7 @@ def show_check(check: int, total: int) -> None:
 
 
 def show_verify(round_: int, total: int, problems: list[str]) -> None:
-    """Announce that jarvis sends the answer back, and why."""
+    """Announce that alia sends the answer back, and why."""
     lines = [f"- {problem.splitlines()[0]}" for problem in problems]
     text = (f"Controle {round_}/{total} : la reponse ne correspond pas aux "
             "faits, retour a l'agent\n" + "\n".join(lines))
@@ -131,7 +131,7 @@ def show_verify(round_: int, total: int, problems: list[str]) -> None:
 
 def show_answer(answer: str) -> None:
     width = min(ANSWER_COLUMNS, shutil.get_terminal_size().columns)
-    print(f"\n{GREEN}{BOLD}jarvis{RESET}\n{wrap_answer(answer, width)}\n")
+    print(f"\n{GREEN}{BOLD}alia{RESET}\n{wrap_answer(answer, width)}\n")
 
 
 def show_diff(diff: str) -> None:

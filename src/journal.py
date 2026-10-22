@@ -1,7 +1,7 @@
 """History of the conversations, kept across sessions.
 
 Each conversation is a JSON file in HISTORY_DIR, written again after every
-exchange, so nothing is lost if jarvis stops abruptly. /history lists and
+exchange, so nothing is lost if alia stops abruptly. /history lists and
 searches them, /resume brings one back into the session.
 """
 from __future__ import annotations
@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 HISTORY_DIR = Path(os.environ.get(
-    "JARVIS_HISTORY_DIR",
-    Path.home() / ".local" / "share" / "jarvis" / "history"))
+    "ALIA_HISTORY_DIR",
+    Path.home() / ".local" / "share" / "alia" / "history"))
 UNSAFE = re.compile(r"[^\w.-]+")
 
 

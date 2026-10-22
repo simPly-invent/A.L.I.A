@@ -1,5 +1,5 @@
 [project]
-name = "jarvis"
+name = "alia"
 version = "0.1.0"
 requires-python = "==3.10.*"
 dependencies = [
@@ -21,7 +21,7 @@ dependencies = [
 
 [project.scripts]
 sandbox = "src.sandbox.cli:main"
-jarvis = "agent_chat.__main__:entry"
+alia = "agent_chat.__main__:entry"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10", "flake8>=7.0"]

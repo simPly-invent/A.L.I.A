@@ -7,8 +7,8 @@ its sentence it is not. The TUI shows the text, and the message is sent
 when the speaker stays silent for SEND_SILENCE_SECONDS: a spoken "point"
 cannot be the signal, Whisper hears it as punctuation or as another word.
 Then clear() starts the next message. While
-paused (jarvis thinking or speaking) the microphone is ignored, so that
-jarvis never hears itself. Each piece is cleaned of the background noise
+paused (alia thinking or speaking) the microphone is ignored, so that
+alia never hears itself. Each piece is cleaned of the background noise
 (fan, keyboard, room) before Whisper hears it, keeping the voice.
 """
 from __future__ import annotations
@@ -29,23 +29,23 @@ import numpy as np
 STT_MODEL = "small"
 LANGUAGE = "fr"
 # Vocabulary hint for Whisper.
-PROMPT = ("Conversation avec Jarvis, assistant de programmation : Python, "
+PROMPT = ("Conversation avec Alia, assistante de programmation : Python, "
           "liste, tuple, dictionnaire, classe, fonction, variable, fichier, "
           "Docker, commit, push, API, terminal.")
-# Microphone: JARVIS_MIC names one (part of its name), otherwise the Mac's
+# Microphone: ALIA_MIC names one (part of its name), otherwise the Mac's
 # own, so that a Bluetooth headset is never switched to its phone profile
 # (its sound would be a call's); else the system's default. A microphone still
 # silent MIC_READY_SECONDS after opening (a headset switching profile, or
 # not worn) is replaced; one sending nothing for MIC_LOST_SECONDS was
 # disconnected, and the choice is made again.
-MIC_ENV = "JARVIS_MIC"
+MIC_ENV = "ALIA_MIC"
 BUILT_IN_MIC = re.compile(r"macbook|imac|built-in|intégré|internal",
                           re.IGNORECASE)
 MIC_READY_SECONDS = 4.0
 MIC_LOST_SECONDS = 1.5
-# Interrupting jarvis while he speaks (barge_in): speech louder than
+# Interrupting alia while he speaks (barge_in): speech louder than
 # usual by BARGE_RATIO for BARGE_BLOCKS (~0.25 s). Only with headphones:
-# through speakers the microphone would hear jarvis and cut him off.
+# through speakers the microphone would hear alia and cut him off.
 BARGE_BLOCKS = 8
 BARGE_RATIO = 2.0
 SPEAKERS = re.compile(r"haut-parleur|speaker|macbook|imac|built-in|intégré"
@@ -77,11 +77,13 @@ NOISE_SECONDS = 1.0
 # A message that is only a hesitation ("Hmm.", "Euh...") is not sent.
 FILLER = re.compile(r"\W*(?:h?m+|euh+|heu+|ah+|oh+|hein|bah|ben|bon)\W*",
                     re.IGNORECASE)
-# A message that is only a farewell ("Au revoir Jarvis") ends /talk.
+# Her name, as Whisper may write it.
+NAME = r"(?:alia|alya|aliya)"
+# A message that is only a farewell ("Au revoir Alia") ends /talk.
 FAREWELL = re.compile(
     r"\W*(?:(?:bon|bien|alors)\W+)?(?:au revoir|bonne nuit|bye|salut|à plus"
     r"|fin de l'écoute|arr[êe]te (?:l'écoute|d'écouter)|stop)"
-    r"(?:\W+jarvis)?(?:\W+merci(?:\W+jarvis)?)?\W*", re.IGNORECASE)
+    rf"(?:\W+{NAME})?(?:\W+merci(?:\W+{NAME})?)?\W*", re.IGNORECASE)
 # A trailing "point" or "point final" also sends the message.
 SEND_WORD = re.compile(r"[\s,.;:!?…-]*\bpoint(?:\s+final)?\W*$",
                        re.IGNORECASE)
@@ -103,7 +105,7 @@ def silent_stderr() -> Iterator[None]:
 
 
 def microphones(skip: set[str]) -> list[tuple[int, str]]:
-    """The input devices to try, best first: the one JARVIS_MIC names,
+    """The input devices to try, best first: the one ALIA_MIC names,
     the Mac's own, the system's default. The device list is read again,
     so that a device connected or gone since is seen."""
     import sounddevice
@@ -192,7 +194,7 @@ class Listener:
     def __init__(self, on_text: Callable[[str, bool], None]) -> None:
         self.on_text = on_text
         self.paused = False
-        # Set while jarvis speaks: speech then calls on_barge, to cut him.
+        # Set while alia speaks: speech then calls on_barge, to cut him.
         self.barge_in = False
         self.on_barge: Callable[[], None] | None = None
         self.state = "loading"

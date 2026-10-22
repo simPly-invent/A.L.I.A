@@ -6,10 +6,10 @@ code is not read at all.
 
 On Apple Silicon the voice is XTTS-v2's " Black", on the GPU
 (about 2 GB, loaded in the background by warm_up(): the TUI shows its
-progress). Elsewhere, or with JARVIS_TTS=piper, it is Piper's French
+progress). Elsewhere, or with ALIA_TTS=piper, it is Piper's French
 "pierre" (fr_FR-upmc-medium). `make voice` downloads them. Without either,
 the system voice reads: `say` on macOS (Thomas, or the one named by
-JARVIS_VOICE), `espeak` elsewhere.
+ALIA_VOICE), `espeak` elsewhere.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ import numpy as np
 TTS_COMMANDS = ("say", "espeak-ng", "espeak")
 PLAYERS = ("afplay", "paplay", "aplay")
 DEFAULT_VOICE = {"say": "Thomas", "espeak-ng": "fr", "espeak": "fr"}
-VOICE_ENV = "JARVIS_VOICE"
+VOICE_ENV = "ALIA_VOICE"
 # say's rate, in words per minute.
 SAY_RATE = "190"
 # Voices: change a name, then run `make voice`. XTTS_VOICE is one of the
@@ -49,13 +49,13 @@ XTTS_VOICE = "Filip Traverse"
 # Piper voices: https://huggingface.co/rhasspy/piper-voices
 PIPER_VOICE = "fr_FR-upmc-medium"
 PIPER_SPEAKER = 1  # multi-voice model: 1 is "pierre", 0 "jessica"
-PIPER_DIR = Path(os.environ.get("JARVIS_PIPER_DIR",
-                                Path.home() / ".cache" / "jarvis" / "piper"))
+PIPER_DIR = Path(os.environ.get("ALIA_PIPER_DIR",
+                                Path.home() / ".cache" / "alia" / "piper"))
 PIPER_MODEL = PIPER_DIR / f"{PIPER_VOICE}.onnx"
 PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 # Below 1 speaks faster.
 PIPER_LENGTH_SCALE = 0.9
-ENGINE_ENV = "JARVIS_TTS"
+ENGINE_ENV = "ALIA_TTS"
 XTTS_SPEED = 1.1
 # XTTS hums on very short inputs: sentences under XTTS_MIN_CHARS are
 # merged with the next, and the audio is capped by the text length.
@@ -177,7 +177,7 @@ def audio_player() -> str | None:
 
 
 def xtts_ready() -> bool:
-    """Apple Silicon with XTTS installed, unless JARVIS_TTS says otherwise
+    """Apple Silicon with XTTS installed, unless ALIA_TTS says otherwise
     or loading it already failed."""
     return (os.environ.get(ENGINE_ENV, "xtts") == "xtts"
             and sys.platform == "darwin" and platform.machine() == "arm64"
@@ -727,7 +727,7 @@ def play_files(first: Audio, ready: queue.Queue[Audio | None],
     plays as one file: starting it costs over half a second."""
     player = str(audio_player())
     batch: list[Audio | None] = [first]
-    with tempfile.TemporaryDirectory(prefix="jarvis-voice-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="alia-voice-") as tmp:
         for index in itertools.count():
             while batch[-1] is not None and not ready.empty():
                 batch.append(ready.get())

@@ -1,7 +1,7 @@
 MODEL ?= qwen/qwen3.8-27b
 ENV_FILE ?= $(CURDIR)/.env
 RC ?= $(HOME)/.$(notdir $(shell echo $$SHELL))rc
-JARVIS_ALIAS = alias jarvis='uv run --project $(CURDIR) --env-file $(ENV_FILE) jarvis'
+ALIA_ALIAS = alias alia='uv run --project $(CURDIR) --env-file $(ENV_FILE) alia'
 
 install:
 	uv sync
@@ -44,15 +44,15 @@ keys-new:
 
 alias:
 	@touch $(RC)
-	@grep -vE '^alias (openloi|freecode|jarvis)=' $(RC) > $(RC).tmp || true
+	@grep -vE '^alias (openloi|freecode|jarvis|alia)=' $(RC) > $(RC).tmp || true
 	@cat $(RC).tmp > $(RC) && rm -f $(RC).tmp
-	@echo "$(JARVIS_ALIAS)" >> $(RC)
-	@echo "Alias jarvis ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
+	@echo "$(ALIA_ALIAS)" >> $(RC)
+	@echo "Alias alia ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
 
 # French voices reading the answers, named in src/speech.py: Piper
 # everywhere (about 75 MB), XTTS too on Apple Silicon (about 2 GB,
 # non-commercial); and Whisper, transcribing /talk (src/listen.py, about
-# 500 MB). jarvis downloads them itself otherwise, on first use.
+# 500 MB). alia downloads them itself otherwise, on first use.
 voice:
 	@uv run python -c "from src import listen, speech; \
 		speech.download_voices(); listen.download_model()"

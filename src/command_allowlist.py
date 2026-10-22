@@ -14,7 +14,7 @@ import shlex
 from pathlib import Path
 
 CONFIG_FILE = (Path(os.environ.get("XDG_CONFIG_HOME", "~/.config"))
-               .expanduser() / "jarvis" / "allowed_commands")
+               .expanduser() / "alia" / "allowed_commands")
 # Read-only commands and builds, until the user edits the list.
 DEFAULT_COMMANDS = (
     "ls", "pwd", "cd", "cat", "head", "tail", "wc", "grep", "rg", "which",

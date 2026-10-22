@@ -3,7 +3,7 @@
 The model's word is not enough: weak models answer "done, tests pass"
 without having changed a file. Before an answer reaches the user, the
 checks below compare it with what really happened in the project (the
-files changed since the turn started, the tests run by jarvis itself).
+files changed since the turn started, the tests run by alia itself).
 Each problem found is sent back to the model as an observation, and the
 ReAct loop goes on, as after a failed step.
 
@@ -125,7 +125,7 @@ class TurnCheck:
         self.before = fingerprints(root)
         # The project after the last step, for each step's report.
         self.last = dict(self.before)
-        # True once jarvis ran the project's tests itself and they passed.
+        # True once alia ran the project's tests itself and they passed.
         self.tests_passed = False
 
     def changed(self) -> dict[Path, str]:
@@ -196,7 +196,7 @@ class TurnCheck:
             failure = run_tests()
             self.tests_passed = failure == ""
             if failure:
-                found.append("jarvis ran the project's tests and they "
+                found.append("alia ran the project's tests and they "
                              f"fail:\n{failure}")
         asked, answered = language(request), language(answer)
         if asked and answered and asked != answered:

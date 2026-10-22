@@ -79,7 +79,7 @@ VISION_PROMPT = (
 HISTORY_ID_RE = re.compile(r"[\w.-]+")
 WEB_TIMEOUT_SECONDS = 15.0
 SEARCH_URL = "https://html.duckduckgo.com/html/"
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) jarvis"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) alia"
 RESULT_RE = re.compile(
     r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
     r'(?:.*?class="result__snippet"[^>]*>(.*?)</a>)?',
@@ -889,7 +889,7 @@ class MCPServerWorkspace:
         @self.mcp.tool()
         def session_diff(filepath: str | None = None) -> str:
             """Unified diff of what write_file, edit_file and delete_file
-            changed since jarvis started, created and deleted files
+            changed since alia started, created and deleted files
             included, the user's own changes left out. Works outside git.
 
             Args:
@@ -907,7 +907,7 @@ class MCPServerWorkspace:
 
         @self.mcp.tool()
         def checkpoint() -> str:
-            """Internal, called by jarvis at the end of each turn: close
+            """Internal, called by alia at the end of each turn: close
             the group of changes the next undo() reverts. Do not call it.
             """
             self._checkpoint()
@@ -929,7 +929,7 @@ class MCPServerWorkspace:
             """Errors and warnings of the language's checker: ruff or
             flake8 (Python), gcc/g++ -fsyntax-only (C, C++), cargo check or
             rustc (Rust), go vet, javac, node --check, shellcheck or bash -n,
-            and JSON/TOML parsing. jarvis runs it after every step that
+            and JSON/TOML parsing. alia runs it after every step that
             edits files and appends the result to the Observation.
 
             Args:
@@ -1026,7 +1026,7 @@ class MCPServerWorkspace:
                 return f"  {e}"
             return ""
         for command in CHECKERS.get(suffix, []):
-            with tempfile.TemporaryDirectory(prefix="jarvis-check-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="alia-check-") as tmp:
                 checker = self._checker_argv(command, path, Path(tmp))
                 if checker is None:
                     continue
@@ -1169,7 +1169,7 @@ class MCPServerWorkspace:
     def _program(candidates: str) -> str | None:
         """First installed program of ``"gcc|clang|cc"``, else None.
 
-        jarvis's own environment is searched too, for the Python linters
+        alia's own environment is searched too, for the Python linters
         installed next to its interpreter.
         """
         own_bin = str(Path(sys.executable).parent)
@@ -1185,7 +1185,7 @@ class MCPServerWorkspace:
                   timeout: int) -> str:
         """Write the sources to a temporary directory, build, then run."""
         suffixes, main_file, build, run = LANGUAGES[language]
-        with tempfile.TemporaryDirectory(prefix="jarvis-run-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="alia-run-") as tmp:
             workdir = Path(tmp).resolve()
             for filename, content in {**files, main_file: code}.items():
                 path = (workdir / filename).resolve()
@@ -1292,7 +1292,7 @@ class MCPServerWorkspace:
         def install_package(packages: str) -> str:
             """Install Python packages the task needs, e.g. after an import
             fails with ModuleNotFoundError. The user is asked to approve
-            first. They go into jarvis's own Python: import them from the
+            first. They go into alia's own Python: import them from the
             next step on.
 
             Args:
@@ -1405,7 +1405,7 @@ class MCPServerWorkspace:
 
     def register_history_tools(self) -> None:
         """Register ``history`` and ``history_read``: the conversations
-        jarvis saved (src/journal.py), read only."""
+        alia saved (src/journal.py), read only."""
         from src.journal import HISTORY_DIR, conversations, load, summary
 
         @self.mcp.tool()
@@ -1451,7 +1451,7 @@ class MCPServerWorkspace:
                       f"{data.get('project')}")]
             for turn in data.get("turns", []):
                 parts.append(f"[{turn['time']}] user: {turn['question']}\n"
-                             f"jarvis: {turn['answer']}")
+                             f"alia: {turn['answer']}")
             return self._truncate("\n\n".join(parts))
 
     def _run(self, argv: list[str]) -> str:

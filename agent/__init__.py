@@ -1,4 +1,4 @@
-"""Helpers shared by the jarvis CLI."""
+"""Helpers shared by the alia CLI."""
 
 from __future__ import annotations
 
