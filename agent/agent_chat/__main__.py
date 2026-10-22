@@ -289,6 +289,8 @@ def repl(session: ChatSession) -> None:
     print(f"jarvis sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
+    voice = speech.AnswerVoice(lambda: session.voice)
+    session.on_answer = voice.heard
     while True:
         try:
             line = read_message(session.suggestion)
@@ -304,8 +306,7 @@ def repl(session: ChatSession) -> None:
         speech.stop()
         answer = session.turn(line)
         show_answer(answer)
-        if session.voice:
-            speech.speak(answer)
+        voice.done(answer, answer.startswith(("[provider error", "[turn ")))
         show_turn_stats(session.session_in, session.session_out,
                         session.conf.model_name, session.history_tokens())
 

@@ -41,13 +41,18 @@ MIN_LEVEL = 0.01
 NOISE_RATIO = 3.0
 START_BLOCKS = 3          # ~0.1 s of speech starts a piece
 PREROLL_SECONDS = 0.3     # kept before it, not to lose the first syllable
-END_SILENCE_SECONDS = 0.8
+END_SILENCE_SECONDS = 0.4  # a piece ends, the message is transcribed
 MIN_SPEECH_SECONDS = 0.2  # a lone "point" lasts about 0.3 s
 MAX_PIECE_SECONDS = 20
 # Silence put between two pieces of the same message.
 GAP_SECONDS = 0.3
-# Silent this long after speaking: the message is finished and sent.
-SEND_SILENCE_SECONDS = 2.0
+# Silent this long after speaking: the message is finished and sent, as
+# soon as its transcription (about 1 s, begun at END_SILENCE_SECONDS) is
+# ready.
+SEND_SILENCE_SECONDS = 1.0
+# Whisper's search width: 1 is about a quarter quicker than 5, and as
+# good on short French requests.
+BEAM_SIZE = 1
 # Whisper invents text on silence or noise: those pieces are dropped.
 MAX_NO_SPEECH = 0.6
 MIN_LOGPROB = -1.0
@@ -82,12 +87,19 @@ def silent_stderr() -> Iterator[None]:
 
 @cache
 def whisper_model() -> Any:
-    """Loaded once, a few seconds (downloaded the first time)."""
+    """Loaded once and warmed up, a few seconds (downloaded the first
+    time)."""
     from faster_whisper import WhisperModel
 
     from .speech import safe_progress_bars
     safe_progress_bars()
-    return WhisperModel(STT_MODEL, device="cpu", compute_type="int8")
+    model = WhisperModel(STT_MODEL, device="cpu", compute_type="int8")
+    # Loaded now rather than on the first message, which they would slow
+    # down by over a second: the noise reduction and Whisper's first run.
+    import noisereduce  # noqa: F401
+    list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
+                          language=LANGUAGE, beam_size=BEAM_SIZE)[0])
+    return model
 
 
 def download_model() -> None:
@@ -105,16 +117,19 @@ def split_send(text: str) -> tuple[str, bool]:
 
 
 def denoised(audio: Any, noise: Any) -> Any:
-    """`audio` without the background noise heard in `noise`."""
+    """`audio` without the background noise heard in `noise`; as it is
+    without a sample of it (guessing the noise takes over a second)."""
+    if not len(noise):
+        return audio
     import noisereduce
     return noisereduce.reduce_noise(
-        y=audio, sr=SAMPLE_RATE, y_noise=noise if len(noise) else None,
-        stationary=len(noise) > 0, prop_decrease=DENOISE).astype(np.float32)
+        y=audio, sr=SAMPLE_RATE, y_noise=noise, stationary=True,
+        prop_decrease=DENOISE).astype(np.float32)
 
 
 def transcribe(audio: Any) -> str:
     segments, _ = whisper_model().transcribe(
-        audio, language=LANGUAGE, beam_size=5, initial_prompt=PROMPT,
+        audio, language=LANGUAGE, beam_size=BEAM_SIZE, initial_prompt=PROMPT,
         condition_on_previous_text=False, vad_filter=False)
     kept = [segment.text.strip() for segment in segments
             if segment.no_speech_prob < MAX_NO_SPEECH
@@ -124,10 +139,13 @@ def transcribe(audio: Any) -> str:
 
 
 class Listener:
-    """Microphone to text, in a thread of its own; `on_text` gets the text
-    of the whole message so far after each piece, and whether it is
-    finished (silence since SEND_SILENCE_SECONDS). `state` is "loading", "listening", "hearing", "transcribing",
-    "paused" or "error" (then `error` says why), `level` the loudness."""
+    """Microphone to text. One thread cuts the audio into pieces of
+    speech, never waiting; another transcribes the message they make, its
+    latest version only. `on_text` gets that text after each piece, and
+    whether the message is finished: silent for SEND_SILENCE_SECONDS and
+    transcribed up to its last piece. `state` is "loading", "listening",
+    "hearing", "transcribing", "paused" or "error" (then `error` says
+    why), `level` the loudness."""
 
     def __init__(self, on_text: Callable[[str, bool], None]) -> None:
         self.on_text = on_text
@@ -138,6 +156,13 @@ class Listener:
         self.stopping = threading.Event()
         self.clearing = threading.Event()
         self.blocks: queue.Queue[Any] = queue.Queue()
+        self.jobs: queue.Queue[tuple[int, int, Any, Any]] = queue.Queue()
+        self.lock = threading.Lock()
+        # The message being said: its number (a new one after each send),
+        # how many pieces it has, and the last transcription (pieces, text).
+        self.message_id = 0
+        self.pieces = 0
+        self.heard: tuple[int, str] = (0, "")
 
     def clear(self) -> None:
         """Forget the message heard so far: it was sent."""
@@ -159,6 +184,7 @@ class Listener:
                     blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),
                     callback=self.record)
                 stream.start()
+            threading.Thread(target=self.transcribing, daemon=True).start()
             try:
                 self.listen()
             finally:
@@ -171,9 +197,34 @@ class Listener:
     def record(self, data: Any, frames: int, when: Any, status: Any) -> None:
         self.blocks.put(data[:, 0].copy())
 
+    def transcribing(self) -> None:
+        """Transcribe the latest version of the message, skipping older
+        ones still waiting."""
+        while not self.stopping.is_set():
+            try:
+                job = self.jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            while not self.jobs.empty():
+                job = self.jobs.get_nowait()
+            message_id, pieces, audio, noise = job
+            text = transcribe(denoised(audio, noise))
+            with self.lock:
+                if message_id != self.message_id:
+                    continue  # sent or dropped meanwhile
+                self.heard = (pieces, text)
+            if text and not self.paused:
+                self.on_text(text, False)
+
+    def new_message(self) -> None:
+        with self.lock:
+            self.message_id += 1
+            self.pieces = 0
+            self.heard = (0, "")
+
     def listen(self) -> None:
-        """Cut the audio into pieces of speech; after each one, transcribe
-        the message they make so far."""
+        """Cut the audio into pieces of speech; hand the message they make
+        to transcribing() after each one; send it once finished."""
         block = BLOCK_SECONDS
         noise = MIN_LEVEL / NOISE_RATIO
         gap = np.zeros(int(GAP_SECONDS * SAMPLE_RATE), dtype=np.float32)
@@ -181,21 +232,25 @@ class Listener:
         quiet: list[Any] = []  # the last silent blocks: the noise
         piece: list[Any] = []
         message: list[Any] = []  # the pieces of the message being said
-        text = ""                # what Whisper made of them
         loud = silent = 0
         waited = 0               # silent blocks since the last piece
         while not self.stopping.is_set():
             try:
                 data = self.blocks.get(timeout=0.2)
             except queue.Empty:
-                continue
+                data = None
             if self.clearing.is_set():
                 self.clearing.clear()
-                message, text = [], ""
+                message = []
+                self.new_message()
             if self.paused:
-                piece, preroll, loud, silent = [], [], 0, 0
-                quiet, message, text = [], [], ""
+                piece, preroll, quiet, message = [], [], [], []
+                loud = silent = 0
+                if self.pieces:
+                    self.new_message()
                 self.state, self.level = "paused", 0.0
+                continue
+            if data is None:
                 continue
             level = float(np.sqrt(np.mean(data ** 2)))
             self.level = level
@@ -207,10 +262,15 @@ class Listener:
                 preroll = (preroll + [data])[-int(PREROLL_SECONDS / block):]
                 loud = loud + 1 if speech else 0
                 waited = 0 if speech else waited + 1
-                self.state = "listening"
-                if text and waited * block >= SEND_SILENCE_SECONDS:
-                    self.on_text(text, True)
-                    message, text = [], ""
+                pieces, text = self.heard
+                behind = pieces != self.pieces
+                self.state = "transcribing" if behind else "listening"
+                if (self.pieces and not behind
+                        and waited * block >= SEND_SILENCE_SECONDS):
+                    if text:
+                        self.on_text(text, True)
+                    message = []
+                    self.new_message()
                 if loud >= START_BLOCKS:
                     piece, preroll, silent = preroll, [], 0
                     self.state = "hearing"
@@ -226,8 +286,7 @@ class Listener:
                 continue
             message += [audio, gap]
             waited = silent
-            self.state = "transcribing"
+            self.pieces += 1
             sample = np.concatenate(quiet) if quiet else np.zeros(0)
-            text = transcribe(denoised(np.concatenate(message), sample))
-            if text and not self.paused and not self.clearing.is_set():
-                self.on_text(text, False)
+            self.jobs.put((self.message_id, self.pieces,
+                           np.concatenate(message), sample))

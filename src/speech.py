@@ -4,7 +4,7 @@ Only the prose is spoken: code blocks, markdown markup and URLs are
 dropped (inline code keeps its text), and an answer that is nothing but
 code is not read at all.
 
-On Apple Silicon the voice is XTTS-v2's "Damien Black", on the GPU
+On Apple Silicon the voice is XTTS-v2's " Black", on the GPU
 (about 2 GB, loaded in the background by warm_up(): the TUI shows its
 progress). Elsewhere, or with JARVIS_TTS=piper, it is Piper's French
 "pierre" (fr_FR-upmc-medium). `make voice` downloads them. Without either,
@@ -13,6 +13,7 @@ JARVIS_VOICE), `espeak` elsewhere.
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib.util
 import itertools
@@ -47,7 +48,7 @@ SAY_RATE = "190"
 # XTTS_MODEL is a Coqui model of the XTTS family, XTTS_VOICE one of its
 # built-in voices (58 for xtts_v2; an unknown name fails with the list).
 XTTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
-XTTS_VOICE = "Damien Black"  # the deepest of its 58 voices (~88 Hz)
+XTTS_VOICE = "Aaron Dreschner"  # the deepest of its 58 voices (~88 Hz)
 # Piper, on the other machines: https://huggingface.co/rhasspy/piper-voices
 PIPER_VOICE = "fr_FR-upmc-medium"
 PIPER_SPEAKER = 1  # for a model of several voices: "pierre"; 0 is "jessica"
@@ -69,6 +70,13 @@ XTTS_TEMPERATURE = 0.65
 XTTS_TOP_P = 0.8
 XTTS_SECONDS_PER_CHAR = 0.11
 XTTS_EXTRA_SECONDS = 1.0
+# XTTS streams its audio, but on a Mac GPU about a quarter slower than
+# it is spoken: a sentence starts playing once that much of its expected
+# length is ready (at least XTTS_PREBUFFER_SECONDS), so it never stalls.
+XTTS_STREAM_CHUNK = 20
+XTTS_PREBUFFER_SECONDS = 0.6
+XTTS_PREBUFFER_SHARE = 0.25
+XTTS_SPOKEN_SECONDS_PER_CHAR = 0.065
 # Warm-up steps: progress reached at their end, and how long they usually
 # take (seconds), so the bar keeps moving during the long ones.
 WARM_STEPS = (("chargement de PyTorch", 0.1, 5),
@@ -117,10 +125,12 @@ EMOJI = re.compile(
     "[\U0001F000-\U0001FAFF\U000E0000-\U000E007F\u2190-\u21FF"
     "\u2300-\u23FF\u25A0-\u27BF\u2900-\u297F\u2B00-\u2BFF"
     "\u2022\u200D\u20E3\uFE0E\uFE0F]+")
+NEXT_LINE = re.compile(r"^\s*[*_]*\s*Next\s*:", re.IGNORECASE)
 TAG = re.compile(r"^\s*\[(?:verified|not verified)[^\]]*\]\s*", re.IGNORECASE)
 
 _lock = threading.Lock()
 _player: subprocess.Popen[bytes] | None = None
+_output: Any = None  # the sound card stream being played
 # Bumped by stop(): a Piper thread of an older answer stops on its own.
 _generation = 0
 # Readings in progress, synthesis included: /talk mutes the microphone
@@ -266,8 +276,11 @@ def load_xtts() -> None:
         latents = voices[XTTS_VOICE]
         speaker = tuple(value.to("mps") for value in latents.values())
         warm_step(2)
-        for _ in range(WARM_PASSES):
-            model.inference("Bonjour.", "fr", *speaker, speed=XTTS_SPEED)
+        for _ in range(WARM_PASSES):  # the same path as the answers
+            for _chunk in model.inference_stream(
+                    "Bonjour, je suis prêt.", "fr", *speaker,
+                    stream_chunk_size=XTTS_STREAM_CHUNK, speed=XTTS_SPEED):
+                pass
         torch.mps.synchronize()
     finally:
         logging.disable(logging.NOTSET)
@@ -366,18 +379,21 @@ def is_heading(lines: list[str], index: int) -> bool:
             and (index == 0 or not lines[index - 1].strip()))
 
 
-def mark_headings(text: str) -> str:
-    """End each title with a full stop and LONG_PAUSE, and each list
+def mark_line(lines: list[str], index: int) -> str:
+    """The line, a title ended with a full stop and LONG_PAUSE, a list
     item with a full stop, so that items are not read as one sentence."""
+    line = lines[index].rstrip()
+    end = "" if line[-1:] in (".", "!", "?", ":", ";") else "."
+    if is_heading(lines, index):
+        return line + end + LONG_PAUSE
+    if LIST_ITEM.match(line):
+        return line + end
+    return line
+
+
+def mark_headings(text: str) -> str:
     lines = text.splitlines()
-    for index, line in enumerate(lines):
-        line = line.rstrip()
-        end = "" if line[-1:] in (".", "!", "?", ":", ";") else "."
-        if is_heading(lines, index):
-            lines[index] = line + end + LONG_PAUSE
-        elif LIST_ITEM.match(line):
-            lines[index] = line + end
-    return "\n".join(lines)
+    return "\n".join(mark_line(lines, index) for index in range(len(lines)))
 
 
 def spoken_text(answer: str) -> str:
@@ -386,7 +402,13 @@ def spoken_text(answer: str) -> str:
     SHORT_PAUSE, and an aside in parentheses is preceded by ASIDE_PAUSE."""
     text = TAG.sub("", answer)
     text = CODE_BLOCK.sub(" ", text)
-    text = mark_headings(text)
+    text = prose(mark_headings(text))
+    return text if re.search(r"[^\W\d_]{2}", text) else ""
+
+
+def prose(text: str) -> str:
+    """Markdown text as it is said: no emoji, markup or URL, English words
+    respelled, pause marks after sentences and colons, before asides."""
     text = EMOJI.sub(" ", text)
     text = INLINE_CODE.sub(r"\1", text)
     text = LINK.sub(r"\1", text)
@@ -394,20 +416,24 @@ def spoken_text(answer: str) -> str:
     text = MARKUP.sub("", text)
     text = " ".join(text.split())
     text = say_like_french(text)
-    text = SENTENCE_END.sub(r"\1" + LONG_PAUSE + " ", text)
+    # The space added lets the last sentence end with its pause too.
+    text = SENTENCE_END.sub(r"\1" + LONG_PAUSE + " ", text + " ")
     text = COLON.sub(":" + SHORT_PAUSE + " ", text)
-    text = ASIDE.sub(ASIDE_PAUSE + " (", text)
-    return text if re.search(r"[^\W\d_]{2}", text) else ""
+    return ASIDE.sub(ASIDE_PAUSE + " (", text).strip()
 
 
 def stop() -> None:
     """Cut the answer being read, if any."""
-    global _player, _generation
+    global _player, _output, _generation
     with _lock:
         _generation += 1
         if _player is not None and _player.poll() is None:
             _player.terminate()
         _player = None
+        if _output is not None:
+            with contextlib.suppress(Exception):  # already closed
+                _output.abort()
+            _output = None
 
 
 def start(command: list[str],
@@ -440,25 +466,46 @@ def write_wav(path: Path, rate: int, frames: bytes) -> None:
         wav.writeframes(frames)
 
 
-def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int]]:
-    """16-bit mono audio of `text`, sentence by sentence, and its rate."""
+def int16(audio: Any) -> Any:
+    return (np.clip(np.asarray(audio, dtype=np.float32).reshape(-1), -1, 1)
+            * 32767).astype(np.int16)
+
+
+def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
+    """16-bit mono audio of `text` as it is produced, its rate, and
+    whether it is a whole sentence (Piper) or a piece of one (XTTS)."""
     if engine == "xtts":
         model, speaker = xtts_model()
         limit = int((XTTS_EXTRA_SECONDS + len(text) * XTTS_SECONDS_PER_CHAR)
                     * 24000)
-        for _ in range(2):
-            wav = model.inference(text, "fr", *speaker, speed=XTTS_SPEED,
-                                  temperature=XTTS_TEMPERATURE,
-                                  top_p=XTTS_TOP_P)["wav"]
-            if len(wav) <= limit:
+        prebuffer = int(max(XTTS_PREBUFFER_SECONDS, XTTS_PREBUFFER_SHARE
+                            * XTTS_SPOKEN_SECONDS_PER_CHAR * len(text))
+                        * 24000)
+        waiting: list[Any] = []
+        sent = total = 0
+        for chunk in model.inference_stream(
+                text, "fr", *speaker, stream_chunk_size=XTTS_STREAM_CHUNK,
+                speed=XTTS_SPEED, temperature=XTTS_TEMPERATURE,
+                top_p=XTTS_TOP_P, enable_text_splitting=True):
+            audio = int16(chunk.detach().cpu())
+            if total + len(audio) > limit:  # humming: cut where it goes on
+                audio = audio[:max(0, limit - total)]
+            total += len(audio)
+            waiting.append(audio)
+            buffered = sum(len(part) for part in waiting)
+            if sent or buffered >= prebuffer:
+                yield np.concatenate(waiting), 24000, False
+                sent, waiting = sent + buffered, []
+            if total >= limit:
                 break
-        yield (np.clip(wav[:limit], -1, 1) * 32767).astype(np.int16), 24000
+        if waiting:
+            yield np.concatenate(waiting), 24000, False
         return
     from piper import SynthesisConfig
     config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
                              length_scale=PIPER_LENGTH_SCALE)
     for chunk in piper_voice().synthesize(text, syn_config=config):
-        yield chunk.audio_int16_array.reshape(-1), chunk.sample_rate
+        yield chunk.audio_int16_array.reshape(-1), chunk.sample_rate, True
 
 
 def pieces(engine: str, text: str) -> Iterator[tuple[str, float]]:
@@ -486,60 +533,150 @@ def pieces(engine: str, text: str) -> Iterator[tuple[str, float]]:
 
 
 def sentences(engine: str, text: str) -> Iterator[tuple[bytes, int, float]]:
-    """Each sentence's trimmed audio and rate, with the pause after it."""
+    """The audio of `text` as it comes, its rate, and the silence that
+    follows each part: the pause after a sentence, none inside one. A
+    whole sentence (Piper) is trimmed of its own silences."""
     for piece, end in pieces(engine, text):
-        previous = None
-        for audio, rate in synthesize(engine, piece):
-            frames = trimmed(audio, rate)
-            if not frames:
-                continue
-            if previous is not None:
-                yield (*previous, PAUSE_SECONDS)
-            previous = (frames, rate)
-        if previous is not None:
-            yield (*previous, end)
+        rate, pause = 0, 0.0
+        for audio, rate, whole in synthesize(engine, piece):
+            frames = trimmed(audio, rate) if whole else int16_bytes(audio)
+            if frames:  # played at once: the next part may take a while
+                pause = PAUSE_SECONDS if whole else 0.0
+                yield frames, rate, pause
+        if rate and end > pause:
+            yield b"", rate, end - pause
 
 
-def produce(engine: str, text: str, generation: int,
+def int16_bytes(audio: Any) -> bytes:
+    return bytes(audio.astype("<i2").tobytes())
+
+
+def ready_part(engine: str, text: str, final: bool) -> tuple[str, str]:
+    """What of the text received so far can be synthesized now, and the
+    rest: up to the last sentence end, and for XTTS only once that is
+    long enough not to hum."""
+    if final:
+        return text, ""
+    end = text.rfind(LONG_PAUSE)
+    if end < 0:
+        return "", text
+    head = text[:end + 1]
+    if (engine == "xtts"
+            and len(PAUSE_MARKS.sub("", head).strip()) < XTTS_MIN_CHARS):
+        return "", text
+    return head, text[end + 1:]
+
+
+def next_text(texts: queue.Queue[str | None], generation: int) -> str | None:
+    """The next text to read; None at its end, or once stop() was called."""
+    while generation == _generation:
+        try:
+            return texts.get(timeout=0.2)
+        except queue.Empty:
+            continue
+    return None
+
+
+def produce(engine: str, texts: queue.Queue[str | None], generation: int,
             ready: queue.Queue[tuple[bytes, int, float] | None]) -> None:
-    """Synthesize into `ready` until the end, or until stop()."""
+    """Synthesize the texts into `ready` as they arrive, until the end or
+    stop()."""
+    received = ""
     try:
-        for sentence in sentences(engine, text):
-            if generation != _generation:
-                break
-            ready.put(sentence)
+        while generation == _generation:
+            text = next_text(texts, generation)
+            final = text is None
+            received += f" {text}" if text else ""
+            head, received = ready_part(engine, received, final)
+            for sentence in sentences(engine, head):
+                if generation != _generation:
+                    return
+                ready.put(sentence)
+            if final:
+                return
     except Exception:  # noqa: BLE001  (the voice must not stop a turn)
         return
     finally:
         ready.put(None)
 
 
-def read_aloud(engine: str, text: str, generation: int) -> None:
-    """Synthesize in one thread, play in this one: each time the player is
-    free, everything synthesized meanwhile plays as one file. Starting the
-    player costs over half a second, so one per sentence would leave a gap
-    before each; one for the whole answer would make it start late."""
+def read_aloud(engine: str, texts: queue.Queue[str | None],
+               generation: int) -> None:
+    """Synthesize in one thread, play in this one, straight to the sound
+    card: no player to start, so no gap between sentences. Without a
+    sound card stream, through afplay instead."""
+    global _output
     ready: queue.Queue[tuple[bytes, int, float] | None] = queue.Queue()
-    threading.Thread(target=produce, args=(engine, text, generation, ready),
+    threading.Thread(target=produce, args=(engine, texts, generation, ready),
                      daemon=True).start()
+    first = ready.get()
+    if first is None:
+        return
+    try:
+        import sounddevice
+        output = sounddevice.RawOutputStream(samplerate=first[1], channels=1,
+                                             dtype="int16")
+        output.start()
+    except Exception:  # noqa: BLE001  (no PortAudio: afplay reads)
+        play_files(first, ready, generation)
+        return
+    with _lock:
+        if generation != _generation:
+            output.close()
+            return
+        _output = output
+    try:
+        item: tuple[bytes, int, float] | None = first
+        while item is not None and generation == _generation:
+            frames, rate, pause = item
+            output.write(frames + bytes(2 * int(pause * rate)))
+            item = ready.get()
+        if generation == _generation:
+            output.stop()  # returns once the last sound is played
+    except Exception:  # noqa: BLE001  (aborted by stop())
+        return
+    finally:
+        with _lock:
+            if _output is output:
+                _output = None
+        output.close()
+
+
+def play_files(first: tuple[bytes, int, float],
+               ready: queue.Queue[tuple[bytes, int, float] | None],
+               generation: int) -> None:
+    """Each time the player is free, everything synthesized meanwhile
+    plays as one file: starting it costs over half a second."""
     player = str(audio_player())
+    batch: list[tuple[bytes, int, float] | None] = [first]
     with tempfile.TemporaryDirectory(prefix="jarvis-voice-") as tmp:
         for index in itertools.count():
-            batch = [ready.get()]
             while batch[-1] is not None and not ready.empty():
                 batch.append(ready.get())
             done = batch[-1] is None
-            sentences_ = [item for item in batch if item is not None]
-            if sentences_:
-                rate = sentences_[0][1]
+            parts = [item for item in batch if item is not None]
+            if parts:
+                rate = parts[0][1]
                 path = Path(tmp) / f"{index}.wav"
                 write_wav(path, rate, b"".join(
                     frames + bytes(2 * int(pause * rate))
-                    for frames, _, pause in sentences_))
+                    for frames, _, pause in parts))
                 if not play([player, str(path)], generation):
                     return
             if done:
                 return
+            batch = [ready.get()]
+
+
+def read_with_command(command: str, texts: queue.Queue[str | None],
+                      generation: int) -> None:
+    """`say` or `espeak` take the whole answer at once."""
+    parts = []
+    while (text := next_text(texts, generation)) is not None:
+        parts.append(text)
+    if parts:
+        play([command, *voice_args(command),
+              PAUSE_MARKS.sub(" ", " ".join(parts))], generation)
 
 
 def speaking() -> bool:
@@ -556,23 +693,116 @@ def reading(target: Callable[..., Any], *args: Any) -> None:
             _reading -= 1
 
 
+class SpeechStream:
+    """An answer read aloud while it is being written: feed() it the text
+    as it arrives, finish() at its end. A line is read once complete (a
+    title is only known by the next one), and in the line being written
+    every finished sentence, so the voice starts with the first one."""
+
+    def __init__(self) -> None:
+        global _reading
+        stop()
+        self.engine = tts_command()
+        self.generation = _generation
+        self.raw = ""
+        self.line = 0          # first line not read yet
+        self.offset = 0        # characters of it already read
+        self.in_code = False
+        self.ended = False     # the closing "Next:" line was reached
+        self.texts: queue.Queue[str | None] = queue.Queue()
+        if self.engine is None:
+            return
+        target = (read_aloud if self.engine in ("xtts", "piper")
+                  else read_with_command)
+        with _lock:
+            _reading += 1
+        threading.Thread(target=reading, daemon=True, args=(
+            target, self.engine, self.texts, self.generation)).start()
+
+    def feed(self, text: str) -> None:
+        self.raw += text
+        self.read(final=False)
+
+    def finish(self) -> None:
+        self.read(final=True)
+        self.texts.put(None)
+
+    def read(self, final: bool) -> None:
+        """Queue what can be read of the text received so far."""
+        if self.engine is None or self.ended:
+            return
+        lines = self.raw.split("\n")
+        complete = len(lines) if final else len(lines) - 1
+        while self.line < complete and not self.ended:
+            self.say(self.line_text(lines, self.line))
+            self.line, self.offset = self.line + 1, 0
+        if final or self.ended or self.in_code or self.line >= len(lines):
+            return
+        line = lines[self.line]
+        if NEXT_LINE.match(line) or "Next:".startswith(line.strip()[:5]):
+            return  # perhaps the closing "Next:" line, not to be read
+        ends = [match.end() for match in SENTENCE_END.finditer(line)
+                if match.end() > self.offset]
+        if ends and not HEADING.match(line):
+            self.say(prose(line[self.offset:ends[-1]]))
+            self.offset = ends[-1]
+
+    def line_text(self, lines: list[str], index: int) -> str:
+        line = lines[index]
+        if line.lstrip().startswith(("```", "~~~")):
+            self.in_code = not self.in_code
+            return ""
+        if self.in_code:
+            return ""
+        if NEXT_LINE.match(line):
+            self.ended = True
+            return ""
+        if index == 0:
+            lines = [TAG.sub("", line), *lines[1:]]
+        return prose(mark_line(lines, index)[self.offset:])
+
+    def say(self, text: str) -> None:
+        if re.search(r"\w", PAUSE_MARKS.sub("", text)):
+            self.texts.put(text)
+
+
+class AnswerVoice:
+    """A turn's answer read aloud: heard() gets it while the model writes
+    it (ChatSession.on_answer), done() at the end of the turn finishes
+    that reading, or reads the whole answer if none was streamed."""
+
+    def __init__(self, enabled: Callable[[], bool]) -> None:
+        self.enabled = enabled
+        self.stream: SpeechStream | None = None
+
+    def heard(self, text: str | None) -> None:
+        if not self.enabled():
+            return
+        if text is None:  # the attempt failed half way: start again
+            if self.stream is not None:
+                stop()
+            self.stream = None
+            return
+        if self.stream is None:
+            self.stream = SpeechStream()
+        self.stream.feed(text)
+
+    def done(self, answer: str, failed: bool) -> None:
+        stream, self.stream = self.stream, None
+        if failed or not self.enabled():
+            if stream is not None:
+                stop()
+        elif stream is not None:
+            stream.finish()
+        else:
+            speak(answer)
+
+
 def speak(answer: str) -> bool:
-    """Start reading `answer` in the background; False if nothing is read."""
-    global _reading
-    command = tts_command()
-    text = spoken_text(answer)
-    if command is None or not text:
+    """Read `answer` aloud in the background; False if nothing is read."""
+    if tts_command() is None or not spoken_text(answer):
         return False
-    stop()
-    generation = _generation
-    with _lock:
-        _reading += 1
-    if command in ("xtts", "piper"):
-        threading.Thread(target=reading, daemon=True, args=(
-            read_aloud, command, text, generation)).start()
-    else:
-        threading.Thread(target=reading, daemon=True, args=(
-            play,
-            [command, *voice_args(command),
-             PAUSE_MARKS.sub(" ", text)], generation)).start()
+    stream = SpeechStream()
+    stream.feed(answer)
+    stream.finish()
     return True

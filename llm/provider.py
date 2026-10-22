@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -134,6 +136,9 @@ class OpenAICompatibleProvider(LLMProvider):
         self.api_key_env = api_key_env
         self.extra_payload = extra_payload or {}
         self.timeout = timeout
+        # Set by the agent loop to get the text while it is generated:
+        # None first (a new attempt starts), then each piece of text.
+        self.on_delta: Callable[[str | None], None] | None = None
 
     def complete(
         self,
@@ -161,6 +166,8 @@ class OpenAICompatibleProvider(LLMProvider):
             payload["stop"] = stop
 
         start = time.monotonic()
+        if self.on_delta is not None:
+            return self.stream(key, payload, start)
         response = httpx.post(
             self.api_url,
             headers={
@@ -190,6 +197,58 @@ class OpenAICompatibleProvider(LLMProvider):
             input_tokens=usage.get("prompt_tokens", 0),
             output_tokens=usage.get("completion_tokens", 0),
             latency_ms=latency_ms,
+            model_name=self.model,
+            api_url=self.api_url,
+            rate_limits=rate_limits(response.headers),
+        )
+
+    def stream(self, key: str, payload: dict[str, Any],
+               start: float) -> LLMResult:
+        """complete(), the text handed to on_delta as it is generated."""
+        on_delta = self.on_delta
+        assert on_delta is not None
+        parts: list[str] = []
+        usage: dict[str, Any] = {}
+        with httpx.stream(
+            "POST", self.api_url,
+            headers={"Authorization": f"Bearer {key}",
+                     "content-type": "application/json"},
+            json={**payload, "stream": True}, timeout=self.timeout,
+        ) as response:
+            if response.status_code >= 400:
+                response.read()
+                recovered = rejected_generation(response)
+                if recovered is not None:
+                    on_delta(None)
+                    on_delta(recovered)
+                    parts.append(recovered)
+                else:
+                    response.raise_for_status()
+            else:
+                on_delta(None)
+                for line in response.iter_lines():
+                    data = line.removeprefix("data:").strip()
+                    if not line.startswith("data:") or data == "[DONE]":
+                        continue
+                    chunk = json.loads(data)
+                    # Groq puts the usage under x_groq, others at the top.
+                    usage = (chunk.get("usage")
+                             or chunk.get("x_groq", {}).get("usage")
+                             or usage)
+                    for choice in chunk.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            parts.append(text)
+                            on_delta(text)
+        text = "".join(parts)
+        chars = sum(len(m["content"]) for m in payload["messages"])
+        return LLMResult(
+            text=text,
+            input_tokens=usage.get("prompt_tokens",
+                                   chars // CHARS_PER_TOKEN),
+            output_tokens=usage.get("completion_tokens",
+                                    len(text) // CHARS_PER_TOKEN),
+            latency_ms=(time.monotonic() - start) * 1000,
             model_name=self.model,
             api_url=self.api_url,
             rate_limits=rate_limits(response.headers),

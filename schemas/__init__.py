@@ -21,6 +21,8 @@ from .tools.tools_agent import (
 from .tools.prompts import (
     CHECK_MESSAGE,
     END_CODE,
+    JARVIS_GUARD,
+    JARVIS_PERSONA,
     STOP_SEQUENCES,
     SYSTEM_PROMPT_CHAT,
     SYSTEM_PROMPT_CHAT_AGENT,
@@ -53,6 +55,8 @@ __all__ = [
     "CHECK_MESSAGE",
     "SYSTEM_PROMPT_CHAT",
     "SYSTEM_PROMPT_CHAT_AGENT",
+    "JARVIS_GUARD",
+    "JARVIS_PERSONA",
     "END_CODE",
     "STOP_SEQUENCES",
     "VERIFIED",

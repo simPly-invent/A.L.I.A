@@ -140,6 +140,8 @@ TALK_STATES = {
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
+# Said when /talk starts (the microphone waits for the end of it).
+TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
 TALK_FULL_LEVEL = 0.15
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
@@ -668,6 +670,8 @@ class JarvisApp(App[None]):
         # Model -> when the mentor may try it again after a failure.
         self.watch_down: dict[str, float] = {}
         session.approve = self.approve_step
+        self.voice = speech.AnswerVoice(lambda: session.voice)
+        session.on_answer = self.voice.heard
 
     def compose(self) -> ComposeResult:
         key, rest = random.choice(TIPS)
@@ -878,6 +882,8 @@ class JarvisApp(App[None]):
                 lambda text, finished: self.call_from_thread(
                     self.heard, text, finished))
             self.talk.start()
+            if self.session.voice:
+                speech.speak(TALK_GREETING)
         elif not on and self.talk is not None:
             self.talk.stop()
             self.talk = None
@@ -1139,12 +1145,12 @@ class JarvisApp(App[None]):
         self.busy = False
         self.watch_turn_done = True
         elapsed = time.monotonic() - self.turn_started
-        if answer.startswith(ERROR_PREFIXES):
+        failed = answer.startswith(ERROR_PREFIXES)
+        if failed:
             self.error(hide_models(answer.strip("[]")))
         else:
             self.add(Markdown(answer, classes="assistant"))
-            if self.session.voice:
-                speech.speak(answer)
+        self.voice.done(answer, failed)
         name, color = self.turn_agent
         meta = Text()
         meta.append("▣ ", style=color)
