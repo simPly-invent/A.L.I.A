@@ -1,7 +1,7 @@
 {
   "description": "Voix integrees au modele XTTS-v2, a copier telles quelles dans XTTS_VOICE (src/speech.py). Rien a telecharger. Hauteur mesuree en Hz sur 'Bonjour monsieur, tous les systemes sont operationnels.', a +/- 20 Hz pres d'une mesure a l'autre. Fichier de reference seulement : le code ne le lit pas.",
   "model": "tts_models/multilingual/multi-dataset/xtts_v2",
-  "current": "Aaron Dreschner",
+  "current": "Filip Traverse",
   "graves": [
     {"name": "Baldur Sanjin", "hz": 82},
     {"name": "Dionisio Schuyler", "hz": 87},

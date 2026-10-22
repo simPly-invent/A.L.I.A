@@ -77,6 +77,11 @@ NOISE_SECONDS = 1.0
 # A message that is only a hesitation ("Hmm.", "Euh...") is not sent.
 FILLER = re.compile(r"\W*(?:h?m+|euh+|heu+|ah+|oh+|hein|bah|ben|bon)\W*",
                     re.IGNORECASE)
+# A message that is only a farewell ("Au revoir Jarvis") ends /talk.
+FAREWELL = re.compile(
+    r"\W*(?:(?:bon|bien|alors)\W+)?(?:au revoir|bonne nuit|bye|salut|à plus"
+    r"|fin de l'écoute|arr[êe]te (?:l'écoute|d'écouter)|stop)"
+    r"(?:\W+jarvis)?(?:\W+merci(?:\W+jarvis)?)?\W*", re.IGNORECASE)
 # A trailing "point" or "point final" also sends the message.
 SEND_WORD = re.compile(r"[\s,.;:!?…-]*\bpoint(?:\s+final)?\W*$",
                        re.IGNORECASE)

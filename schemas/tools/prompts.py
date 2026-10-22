@@ -31,7 +31,8 @@ This message was spoken, and your answer will be read aloud while it is \
 shown. It is conversation first: answer it directly, and use a tool only \
 when the request clearly needs the project's files or a command. Answer \
 like someone talking, in two to four short sentences. No \
-table, no heading, no list unless asked; code only when asked, and short. \
+table, no heading, no list unless asked; code only when asked, and short; \
+formulas in words ("a au carré plus b au carré"), never in LaTeX. \
 End with the "Next:" line as usual.
 """
 

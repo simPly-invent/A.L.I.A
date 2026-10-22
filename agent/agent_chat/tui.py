@@ -144,9 +144,14 @@ TALK_STATES = {
 }
 TALK_LEVEL_WIDTH = 20
 REVEAL_MIN_SECONDS = 0.05
+# A spoken passage is written in this share of its reading time: the text
+# runs a little ahead of the voice.
+REVEAL_PACE = 0.85
 HISTORY_SHOWN = 15
 # Spoken when /talk starts.
 TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
+# Spoken when /talk ends on a farewell ("Au revoir Jarvis").
+TALK_FAREWELL = "Au revoir, monsieur."
 TALK_FULL_LEVEL = 0.15
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
@@ -1005,7 +1010,12 @@ class JarvisApp(App[None]):
             message = message if send else text
             self.talk_text = ""
             self.talk.clear()
-            if message and not listen.FILLER.fullmatch(message):
+            if listen.FAREWELL.fullmatch(message):
+                self.set_talk(False)
+                if self.session.voice:
+                    speech.speak(TALK_FAREWELL)
+                self.notify("écoute : off, au revoir monsieur")
+            elif message and not listen.FILLER.fullmatch(message):
                 self.start_turn(message, spoken=True)
 
     # -- input ------------------------------------------------------------
@@ -1330,7 +1340,7 @@ class JarvisApp(App[None]):
             self.add(widget)
         reveal["from"] = reveal["shown"]
         reveal["to"], reveal["since"] = read_to, time.monotonic()
-        reveal["seconds"] = max(seconds, REVEAL_MIN_SECONDS)
+        reveal["seconds"] = max(seconds * REVEAL_PACE, REVEAL_MIN_SECONDS)
 
     def tick_reveal(self) -> None:
         """Write the spoken answer word by word, as far as the voice is;

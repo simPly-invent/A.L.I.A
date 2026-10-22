@@ -45,7 +45,7 @@ SAY_RATE = "190"
 # Voices: change a name, then run `make voice`. XTTS_VOICE is one of the
 # model's built-in voices, listed in xtts_voices.json.
 XTTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
-XTTS_VOICE = "Tammy Grit"
+XTTS_VOICE = "Filip Traverse"
 # Piper voices: https://huggingface.co/rhasspy/piper-voices
 PIPER_VOICE = "fr_FR-upmc-medium"
 PIPER_SPEAKER = 1  # multi-voice model: 1 is "pierre", 0 "jessica"
@@ -112,6 +112,34 @@ EMOJI = re.compile(
     "[\U0001F000-\U0001FAFF\U000E0000-\U000E007F\u2190-\u21FF"
     "\u2300-\u23FF\u25A0-\u27BF\u2900-\u297F\u2B00-\u2BFF"
     "\u2022\u200D\u20E3\uFE0E\uFE0F]+")
+# Formulas: XTTS stumbles on their symbols, humming or skipping the rest
+# of the sentence. LaTeX between $ (or $$) and a few plain ones are said.
+MATH = re.compile(r"\${1,2}([^$\n]+?)\${1,2}")
+MATH_WORDS = [(re.compile(pattern), words) for pattern, words in (
+    (r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r" \1 sur \2 "),
+    (r"\\sqrt\{([^{}]*)\}", r" racine de \1 "),
+    (r"\^\{?2\}?", " au carré "),
+    (r"\^\{?3\}?", " au cube "),
+    (r"\^\{?([^{}\s]+)\}?", r" puissance \1 "),
+    (r"_\{?([^{}\s]+)\}?", r" \1 "),
+    (r"\\(?:times|cdot)|\*|×", " fois "),
+    (r"\\(?:leq?)|≤|<=", " inférieur ou égal à "),
+    (r"\\(?:geq?)|≥|>=", " supérieur ou égal à "),
+    (r"\\neq|≠|!=", " différent de "),
+    (r"=", " égale "),
+    (r"<", " inférieur à "),
+    (r">", " supérieur à "),
+    (r"\+", " plus "),
+    (r"(?<=\S)\s*[-−]\s*(?=\S)", " moins "),
+    (r"/", " sur "),
+    (r"\\pi|π", " pi "),
+    (r"[{}]", " "),
+)]
+# A formula written plainly, operators between spaces: "a + b = c".
+OPERATOR = re.compile(r"(?<=[\w²³)])\s+([=+×])\s+(?=[\w(])")
+OPERATORS = {"=": " égale ", "+": " plus ", "×": " fois "}
+SUPERSCRIPT = re.compile(r"[²³]")
+SUPERSCRIPTS = {"²": " au carré", "³": " au cube"}
 NEXT_LINE = re.compile(r"^\s*[*_]*\s*Next\s*:", re.IGNORECASE)
 TAG = re.compile(r"^\s*\[(?:verified|not verified)[^\]]*\]\s*", re.IGNORECASE)
 
@@ -389,9 +417,22 @@ def spoken_text(answer: str) -> str:
     return text if re.search(r"[^\W\d_]{2}", text) else ""
 
 
+def math_words(formula: str) -> str:
+    """A formula as it is said in French: "a^2 + b^2 = c^2" is "a au
+    carré plus b au carré égale c au carré"."""
+    for pattern, words in MATH_WORDS:
+        formula = pattern.sub(words, formula)
+    return " ".join(formula.replace("\\", " ").split())
+
+
 def prose(text: str) -> str:
-    """Markdown text as it is said: no emoji, markup or URL, English words
-    respelled, pause marks after sentences and colons, before asides."""
+    """Markdown text as it is said: formulas in words, no emoji, markup or
+    URL, English words respelled, pause marks after sentences and colons,
+    before asides."""
+    text = MATH.sub(lambda match: math_words(match[1]), text)
+    text = SUPERSCRIPT.sub(lambda match: SUPERSCRIPTS[match[0]], text)
+    text = MARKUP.sub("", text)
+    text = OPERATOR.sub(lambda match: OPERATORS[match[1]], text)
     text = EMOJI.sub(" ", text)
     text = INLINE_CODE.sub(r"\1", text)
     text = LINK.sub(r"\1", text)
@@ -522,7 +563,8 @@ def sentences(engine: str, text: str,
     follows each part (the pause after a sentence, none inside one), and
     how far the answer is read once it has played: read_up_to() turns a
     position in `text` into one in the answer. A whole sentence (Piper) is
-    trimmed of its own silences."""
+    trimmed of its own silences, and the pauses are added; XTTS reads the
+    punctuation itself, its pauses included, so nothing is added."""
     for piece, end, start, stop in pieces(engine, text):
         rate, pause, played = 0, 0.0, 0.0
         expected = max(len(piece) * XTTS_SPOKEN_SECONDS_PER_CHAR, 0.1)
@@ -535,7 +577,8 @@ def sentences(engine: str, text: str,
                 yield (frames, rate, pause,
                        read_up_to(start + round((stop - start) * share)))
         if rate:
-            yield b"", rate, max(end - pause, 0.0), read_up_to(stop)
+            silence = 0.0 if engine == "xtts" else max(end - pause, 0.0)
+            yield b"", rate, silence, read_up_to(stop)
 
 
 def int16_bytes(audio: Any) -> bytes:
@@ -544,18 +587,21 @@ def int16_bytes(audio: Any) -> bytes:
 
 def ready_part(engine: str, text: str, final: bool) -> tuple[str, str]:
     """What of the text received so far can be synthesized now, and the
-    rest: up to the last sentence end, and for XTTS only once that is
-    long enough not to hum."""
+    rest: up to a sentence end. For XTTS, only up to where the pieces
+    merged by pieces() are long enough not to hum: a short sentence last
+    waits for the next one, as it would with the whole answer."""
     if final:
         return text, ""
-    end = text.rfind(LONG_PAUSE)
-    if end < 0:
-        return "", text
-    head = text[:end + 1]
-    if (engine == "xtts"
-            and len(PAUSE_MARKS.sub("", head).strip()) < XTTS_MIN_CHARS):
-        return "", text
-    return head, text[end + 1:]
+    if engine != "xtts":
+        end = text.rfind(LONG_PAUSE)
+        return (text[:end + 1], text[end + 1:]) if end >= 0 else ("", text)
+    cut, length, start = -1, 0, 0
+    for match in re.finditer(LONG_PAUSE, text):
+        length += len(PAUSE_MARKS.sub("", text[start:match.start()]).strip())
+        start = match.end()
+        if length >= XTTS_MIN_CHARS:
+            cut, length = match.start(), 0
+    return (text[:cut + 1], text[cut + 1:]) if cut >= 0 else ("", text)
 
 
 def next_text(texts: queue.Queue[Text | None],

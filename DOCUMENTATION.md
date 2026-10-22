@@ -362,7 +362,11 @@ process that fails inside the TUI.
    "S L A", in exact case so that "un cri" is not "C R I").
 4. Pause marks are inserted: long after titles and sentence ends (0.5 s),
    short after colons (0.3 s), shorter before an aside in parentheses
-   (0.2 s). The closing `Next:` line is never read.
+   (0.2 s). Piper gets these pauses as silences; XTTS reads the
+   punctuation itself, pauses included, so it gets none and the marks only
+   split its text into sentences. Formulas are said in words (`a^2`,
+   `a²` → "a au carré", `=` → "égale"), in LaTeX or written plainly: XTTS
+   stumbles on their symbols. The closing `Next:` line is never read.
 
 ### 8.4 Streaming
 
@@ -452,6 +456,11 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    the voice stops, a turn still being written is interrupted, what was
    written stays shown marked "interrompu", and the words that interrupted
    him start the next message.
+9. **Ending by voice.** A message that is only a farewell ("Au revoir
+   Jarvis", "Bonne nuit Jarvis", "Fin de l'écoute", "Stop", `FAREWELL`)
+   ends `/talk`: jarvis answers "Au revoir, monsieur." and the prompt comes
+   back. A sentence that merely contains "au revoir" is a normal message;
+   one that is only a hesitation ("Hmm.", `FILLER`) is not sent.
 
 Whisper (`STT_MODEL = "small"`, int8 on the CPU) runs locally: nothing said
 leaves the machine. The model and the noise reduction are loaded and run
