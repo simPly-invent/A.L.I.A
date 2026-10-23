@@ -35,6 +35,13 @@ REVIEW_RE = re.compile(
     r"\b(?:check\w*|v[ée]rifi\w*|regard\w*|reli[st]\w*|relire|jug\w*"
     r"|avis|analys\w*|[ée]valu\w*|inspect\w*|review\w*|qu'en penses"
     r"|what do you think|look at)\b", re.I)
+# Other verbs that ask for work on the project: with them, a request that
+# also says "regarde" or "check" is not a judgment only.
+WORK_RE = re.compile(
+    r"\b(?:fai[st]|faire|cod(?:er|ez|e[- ](?:moi|la|le|les|un|une))"
+    r"|g[ée]n[èée]r\w*|construi\w*|termin\w*"
+    r"|compl[eè]t\w*|d[ée]velopp\w*|optimis\w*|nettoi\w*|nettoy\w*"
+    r"|refai\w*|build|make|finish|generate|optimi[sz]e|clean)\b", re.I)
 FIX_RE = re.compile(r"\b(?:corrig\w*|r[ée]par\w*|fix\w*)\b", re.I)
 TESTS_ASKED_RE = re.compile(
     r"\b(?:[ée]cri[st]\w*|ajout\w*|write|add)\b.{0,40}\btest", re.I)
@@ -84,6 +91,7 @@ def asks_review(request: str) -> bool:
     """True when the request asks for a judgment ("vérifie ce fichier",
     "qu'en penses-tu ?") and for no change: the turn must not write."""
     return (REVIEW_RE.search(request) is not None
+            and WORK_RE.search(request) is None
             and not asks_change(request))
 
 

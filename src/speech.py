@@ -359,10 +359,16 @@ def warm_xtts() -> None:
     checker()
 
 
-@cache
 def checker() -> Any:
     """Whisper, to hear what XTTS said; None when ALIA_TTS_CHECK=0 or
-    when it was not downloaded: it is never downloaded here."""
+    when it was not downloaded: it is never downloaded here. The warm-up
+    and the first reading may ask at once: it is loaded only once."""
+    with _check_lock:
+        return load_checker()
+
+
+@cache
+def load_checker() -> Any:
     if os.environ.get(CHECK_ENV, "1") == "0":
         return None
     try:
@@ -616,7 +622,10 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
                 break
         end = len(said)
         if end > hold:
-            end = spoken_end(said, text) or end
+            try:
+                end = spoken_end(said, text) or end
+            except Exception:  # noqa: BLE001, S110  (unchecked beats unread)
+                pass
         if end > sent:
             yield said[sent:end], XTTS_RATE, False
         return
