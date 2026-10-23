@@ -381,27 +381,39 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   the answer is complete.
 - **Pieces.** `produce` cuts the text at pause marks for Piper. XTTS waits
   for the whole answer, then gets its sentences grouped into pieces of at
-  most `XTTS_PIECE_CHARS` (250; its limit in French is 273), the first one
-  shorter (`XTTS_FIRST_PIECE_CHARS`) for the voice to start sooner; a
-  sentence is never cut, and a last piece under `XTTS_MIN_CHARS` goes with
-  the one before (XTTS hums on very short inputs).
+  most `XTTS_PIECE_CHARS` (250; its limit in French is 273), the first ones
+  shorter and growing (`XTTS_FIRST_PIECES`: 100, 130, 170, 220) for the
+  voice to start sooner; a sentence is never cut, and a last piece under
+  `XTTS_MIN_CHARS` goes with the one before (XTTS hums on very short
+  inputs).
 - **Synthesis.** Piper yields whole sentences (trimmed of their silences).
   XTTS synthesizes each piece in one `inference` call, never streamed in
-  chunks of tokens: their joins broke its diction. The next piece is
-  synthesized while one plays; each piece's audio is capped by its text
-  length, cutting a hum.
+  chunks of tokens: their joins broke its diction. Each piece's audio is
+  capped by its text length, cutting a hum, scaled down when it peaks
+  above `XTTS_PEAK` instead of clipping (clipping crackles), and faded in
+  and out over `FADE_SECONDS` so that a cut never clicks.
+- **No gaps.** XTTS synthesizes about as fast as it speaks, sometimes
+  slower: played as soon as ready, the pieces would come with a silence
+  between them. `in_time` holds the audio until, at the speed measured on
+  the pieces already done (`XTTS_SMOOTH_MARGIN` added), the next piece is
+  ready before it is needed and the rest before the voice gets there. A
+  short answer plays at once; a long one on a slow machine waits longer,
+  then plays without a gap.
 - **Check.** XTTS sometimes invents syllables or hums after the text.
-  Whisper (the model of `/talk`, on the CPU) transcribes the audio with
-  word timestamps, `spoken_end` aligns what it heard with the text
-  (`difflib`), and the audio is cut at the first silence after the text's
-  last word when words follow it or the sound goes on `CHECK_HUM_SECONDS`
-  past it. When Whisper did not recognize the end of the text, nothing is
-  cut. Off with `ALIA_TTS_CHECK=0`, or when Whisper was not downloaded
-  (`make voice`); it checks the end of each piece.
+  Whisper (the model of `/talk`, on the CPU) transcribes the last
+  `CHECK_WINDOW_SECONDS` (6 s) of each piece with word timestamps,
+  `spoken_end` aligns what it heard with the text (`difflib`), and the
+  audio is cut at the first silence after the text's last word when words
+  follow it or the sound goes on `CHECK_HUM_SECONDS` past it. When Whisper
+  did not recognize the end of the text, nothing is cut. Off with
+  `ALIA_TTS_CHECK=0` (each piece is then ready a little sooner), or when
+  Whisper was not downloaded (`make voice`).
 - **Playback.** The audio goes straight to the sound card through
-  `sounddevice`, with no player to start, so no gap between sentences;
-  `afplay` is the fallback. `stop()` cuts a reading at once; `speaking()`
-  tells whether one is in progress.
+  `sounddevice`, with no player to start, so no gap between sentences, and
+  a large buffer (`latency="high"`): with a small one, the load of XTTS
+  and Whisper runs it dry, and the voice crackles. `afplay` is the
+  fallback. `stop()` cuts a reading at once; `speaking()` tells whether
+  one is in progress.
 - **In a turn.** `AnswerVoice` connects it all: `heard()` receives the
   streamed answer, `done()` finishes that reading at the end of the turn, or
   reads the whole answer when it was not streamed.

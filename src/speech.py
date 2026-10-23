@@ -60,13 +60,24 @@ ENGINE_ENV = "ALIA_TTS"
 XTTS_SPEED = 1.1
 # XTTS gets whole sentences, grouped up to XTTS_PIECE_CHARS (its limit
 # in French is 273), each piece in one call, never streamed in chunks:
-# cut up, it loses its diction. The first piece is shorter, for the voice
-# to start sooner; the next one is synthesized while it plays. A last
+# cut up, it loses its diction. The first pieces are shorter
+# (XTTS_FIRST_PIECES), for the voice to start sooner; the next one is
+# synthesized while one plays. A last
 # piece under XTTS_MIN_CHARS goes with the one before: XTTS hums on very
 # short inputs. The audio is capped by the text length, cutting a hum.
 XTTS_PIECE_CHARS = 250
-XTTS_FIRST_PIECE_CHARS = 120
+XTTS_FIRST_PIECES = (100, 130, 170, 220)
 XTTS_MIN_CHARS = 30
+# XTTS synthesizes about as fast as it speaks, often a little slower: the
+# voice starts once enough is synthesized for the rest to be ready before
+# it is needed, at the speed measured on the pieces already done, plus
+# this margin. No gap between the pieces then.
+XTTS_SMOOTH_MARGIN = 1.1
+# Peak of the audio sent to the sound card: a louder XTTS piece is
+# scaled down, not clipped (clipping crackles). Each piece fades in and
+# out over FADE_SECONDS, so that a cut never clicks.
+XTTS_PEAK = 0.95
+FADE_SECONDS = 0.01
 XTTS_TEMPERATURE = 0.65
 XTTS_TOP_P = 0.8
 XTTS_SECONDS_PER_CHAR = 0.11
@@ -77,6 +88,9 @@ XTTS_RATE = 24000
 # (invented syllables, a hum) is cut. ALIA_TTS_CHECK=0 turns it off;
 # without Whisper (`make voice`) it is off.
 CHECK_ENV = "ALIA_TTS_CHECK"
+# Only the end of a piece is transcribed: invented syllables come after
+# the text, and Whisper is several times faster on a few seconds.
+CHECK_WINDOW_SECONDS = 6.0
 CHECK_RATE = 16000
 # Whisper times the end of a word short: the cut goes to the first
 # silence of CHECK_GAP_SECONDS after it, at most CHECK_TAIL_SECONDS later.
@@ -405,7 +419,8 @@ def spoken_end(audio: Any, text: str) -> int | None:
     expected = words(text)
     if model is None or not expected or not len(audio):
         return None
-    samples = audio.astype(np.float32) / 32768
+    offset = max(0, len(audio) - int(CHECK_WINDOW_SECONDS * XTTS_RATE))
+    samples = audio[offset:].astype(np.float32) / 32768
     at = np.arange(0, len(samples), XTTS_RATE / CHECK_RATE)
     resampled = np.interp(at, np.arange(len(samples)),
                           samples).astype(np.float32)
@@ -413,7 +428,8 @@ def spoken_end(audio: Any, text: str) -> int | None:
         segments, _ = model.transcribe(
             resampled, language="fr", beam_size=1, word_timestamps=True,
             condition_on_previous_text=False, vad_filter=False)
-        heard = [(token, word.end) for segment in segments
+        heard = [(token, word.end + offset / XTTS_RATE)
+                 for segment in segments
                  for word in segment.words or []
                  for token in words(word.word)]
     matcher = difflib.SequenceMatcher(None, expected,
@@ -585,8 +601,25 @@ def write_wav(path: Path, rate: int, frames: bytes) -> None:
 
 
 def int16(audio: Any) -> Any:
-    return (np.clip(np.asarray(audio, dtype=np.float32).reshape(-1), -1, 1)
-            * 32767).astype(np.int16)
+    """16-bit audio, scaled down to XTTS_PEAK when louder: never
+    clipped."""
+    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    if peak > XTTS_PEAK:
+        audio = audio * (XTTS_PEAK / peak)
+    return (audio * 32767).astype(np.int16)
+
+
+def faded(audio: Any, rate: int) -> Any:
+    """`audio` faded in and out over FADE_SECONDS."""
+    length = min(int(FADE_SECONDS * rate), len(audio) // 2)
+    if not length:
+        return audio
+    ramp = np.linspace(0.0, 1.0, length, dtype=np.float32)
+    audio = audio.astype(np.float32)
+    audio[:length] *= ramp
+    audio[-length:] *= ramp[::-1]
+    return audio.astype(np.int16)
 
 
 def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
@@ -609,7 +642,7 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
         except Exception:  # noqa: BLE001, S110  (unchecked beats unread)
             pass
         if end:
-            yield said[:end], XTTS_RATE, False
+            yield faded(said[:end], XTTS_RATE), XTTS_RATE, False
         return
     from piper import SynthesisConfig
     config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
@@ -643,8 +676,8 @@ def pieces(engine: str,
 
 def xtts_pieces(text: str) -> Iterator[tuple[str, float, int, int]]:
     """The sentences of `text`, without the pause marks, grouped into
-    pieces of at most XTTS_PIECE_CHARS (XTTS_FIRST_PIECE_CHARS for the
-    first); a longer sentence is a piece alone, never cut."""
+    pieces of at most XTTS_PIECE_CHARS (XTTS_FIRST_PIECES for the first
+    ones); a longer sentence is a piece alone, never cut."""
     parts = PAUSE_MARKS.split(text)
     said: list[tuple[str, int, int]] = []    # (sentence, start, stop)
     pending = ""
@@ -659,8 +692,8 @@ def xtts_pieces(text: str) -> Iterator[tuple[str, float, int, int]]:
             pending, start = "", position
     groups: list[list[Any]] = []
     for sentence, begin, end in said:
-        limit = XTTS_PIECE_CHARS if len(groups) > 1 else (
-            XTTS_FIRST_PIECE_CHARS if groups else 0)
+        sizes = XTTS_FIRST_PIECES[len(groups) - 1:] if groups else (0,)
+        limit = sizes[0] if sizes else XTTS_PIECE_CHARS
         if groups and len(groups[-1][0]) + 1 + len(sentence) <= limit:
             groups[-1][0] += " " + sentence
             groups[-1][2] = end
@@ -681,8 +714,13 @@ def sentences(engine: str, text: str,
     how far the answer is read once it has played: read_up_to() turns a
     position in `text` into one in the answer. A whole sentence (Piper) is
     trimmed of its own silences, and the pauses are added; XTTS reads the
-    punctuation itself, its pauses included, so nothing is added."""
-    for piece, end, start, stop in pieces(engine, text):
+    punctuation itself, its pauses included, so nothing is added. XTTS's
+    audio is held until it can play without a gap (in_time)."""
+    listed = list(pieces(engine, text))
+    held: list[Audio] | None = [] if engine == "xtts" else None
+    begun, seconds, done = time.monotonic(), 0.0, 0
+    for index, (piece, end, start, stop) in enumerate(listed):
+        parts: list[Audio] = []
         rate, pause, played = 0, 0.0, 0.0
         expected = max(len(piece) * XTTS_SPOKEN_SECONDS_PER_CHAR, 0.1)
         for audio, rate, whole in synthesize(engine, piece):
@@ -691,11 +729,38 @@ def sentences(engine: str, text: str,
                 pause = PAUSE_SECONDS if whole else 0.0
                 played += len(frames) / 2 / rate
                 share = min(played / expected, READ_SHARE_BEFORE_END)
-                yield (frames, rate, pause,
-                       read_up_to(start + round((stop - start) * share)))
+                parts.append((frames, rate, pause, read_up_to(
+                    start + round((stop - start) * share))))
+                if held is None:
+                    yield parts.pop()
         if rate:
             silence = 0.0 if engine == "xtts" else max(end - pause, 0.0)
-            yield b"", rate, silence, read_up_to(stop)
+            parts.append((b"", rate, silence, read_up_to(stop)))
+        if held is None:
+            yield from parts
+            continue
+        held += parts
+        seconds += played
+        done += len(piece)
+        later = [len(other) for other, *_ in listed[index + 1:]]
+        if in_time(seconds, time.monotonic() - begun, done, later):
+            yield from held
+            held = None
+    yield from held or []
+
+
+def in_time(seconds: float, spent: float, done: int,
+            later: list[int]) -> bool:
+    """Whether the `seconds` of audio of the first `done` characters,
+    synthesized in `spent` seconds, can start playing: at the same speed,
+    the next piece (of `later`, the lengths of those left) is ready
+    before they have played, and the rest before the voice gets there."""
+    if not later or not seconds:
+        return not later
+    per_char = seconds / done
+    slowness = spent / seconds * XTTS_SMOOTH_MARGIN
+    return (seconds >= slowness * later[0] * per_char
+            and seconds >= (slowness - 1) * sum(later) * per_char)
 
 
 def int16_bytes(audio: Any) -> bytes:
@@ -778,8 +843,10 @@ def read_aloud(engine: str, texts: queue.Queue[Text | None], generation: int,
         return
     try:
         import sounddevice
+        # A large buffer: while XTTS and Whisper load the computer, a small
+        # one runs dry, and the voice crackles.
         output = sounddevice.RawOutputStream(samplerate=first[1], channels=1,
-                                             dtype="int16")
+                                             dtype="int16", latency="high")
         output.start()
     except Exception:  # noqa: BLE001
         play_files(first, ready, generation, on_progress)
