@@ -311,7 +311,8 @@ def repl(session: ChatSession) -> None:
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
     voice = speech.AnswerVoice(lambda: session.voice)
-    session.on_answer = voice.heard
+    # The answer is read once written in full, not as it streams:
+    # fed sentence by sentence, XTTS lost its diction.
     while True:
         try:
             line = read_message(session.suggestion)

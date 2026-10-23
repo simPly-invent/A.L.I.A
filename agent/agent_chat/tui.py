@@ -728,7 +728,8 @@ class AliaApp(App[None]):
         self.watch_down: dict[str, float] = {}
         session.approve = self.approve_step
         self.voice = speech.AnswerVoice(lambda: session.voice)
-        session.on_answer = self.voice.heard
+        # The answer is read once written in full, not as it streams:
+        # fed sentence by sentence, XTTS lost its diction.
 
     def compose(self) -> ComposeResult:
         key, rest = random.choice(TIPS)
