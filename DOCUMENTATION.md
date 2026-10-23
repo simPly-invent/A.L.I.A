@@ -387,6 +387,16 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   slower than real time on MPS, a sentence starts playing once that share of
   it is buffered. Each piece's audio is capped by its text length, cutting a
   hum.
+- **Check.** XTTS sometimes invents syllables or hums after the text. The
+  audio of a piece beyond `XTTS_CHECK_SHARE` of its expected length is held
+  back until the piece is done; Whisper (the model of `/talk`, on the CPU)
+  then transcribes the whole piece with word timestamps, `spoken_end` aligns
+  what it heard with the text (`difflib`), and the audio is cut at the first
+  silence after the text's last word when words follow it or the sound goes
+  on `CHECK_HUM_SECONDS` past it. When Whisper did not recognize the end of
+  the text, nothing is cut. Off with `ALIA_TTS_CHECK=0`, or when Whisper was
+  not downloaded (`make voice`); it never catches invented syllables in the
+  middle of a sentence, already played by then.
 - **Playback.** The audio goes straight to the sound card through
   `sounddevice`, with no player to start, so no gap between sentences;
   `afplay` is the fallback. `stop()` cuts a reading at once; `speaking()`

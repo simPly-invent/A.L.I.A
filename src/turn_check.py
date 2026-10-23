@@ -30,6 +30,11 @@ ACTION_RE = re.compile(
 HOW_TO_RE = re.compile(
     r"\b(?:comment|how(?: to| do| can| should| would)?)\b[^.!?\n]{0,40}$",
     re.I)
+# Verbs asking for a judgment of the project, not a change of it.
+REVIEW_RE = re.compile(
+    r"\b(?:check\w*|v[ée]rifi\w*|regard\w*|reli[st]\w*|relire|jug\w*"
+    r"|avis|analys\w*|[ée]valu\w*|inspect\w*|review\w*|qu'en penses"
+    r"|what do you think|look at)\b", re.I)
 FIX_RE = re.compile(r"\b(?:corrig\w*|r[ée]par\w*|fix\w*)\b", re.I)
 TESTS_ASKED_RE = re.compile(
     r"\b(?:[ée]cri[st]\w*|ajout\w*|write|add)\b.{0,40}\btest", re.I)
@@ -73,6 +78,13 @@ def asks_change(request: str) -> bool:
     verb that is not part of a "how to" question."""
     return any(HOW_TO_RE.search(request[:match.start()]) is None
                for match in ACTION_RE.finditer(request))
+
+
+def asks_review(request: str) -> bool:
+    """True when the request asks for a judgment ("vérifie ce fichier",
+    "qu'en penses-tu ?") and for no change: the turn must not write."""
+    return (REVIEW_RE.search(request) is not None
+            and not asks_change(request))
 
 
 def is_test_file(path: Path) -> bool:
