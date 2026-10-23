@@ -63,7 +63,7 @@ from .command_allowlist import (
 )
 from .display_func import show_check, show_step, show_verify
 from .journal import Journal
-from .turn_check import TurnCheck, failing_tests
+from .turn_check import TurnCheck, asks_review, failing_tests
 
 MAX_ACTION_CHARS = 60
 # Header of the tool outputs sent to the model.
@@ -91,6 +91,10 @@ DEMO_MESSAGE = (
 # Prose length that makes a reply an explanation, not a step.
 EXPLANATION_MIN_CHARS = 200
 FENCED_BLOCK = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
+REVIEW_ONLY_MESSAGE = (
+    "Observation: not run. The user asked for your judgment, not for a "
+    "change: do not write, edit or delete any file in this turn. Answer "
+    "with what you found, and offer the fix in the Next: line.")
 WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
 # Any mention, so that an alias (`f = install_package`) is caught too.
 INSTALL_TOOL = re.compile(r"\binstall_package\b")
@@ -589,6 +593,9 @@ class ChatSession(AgentLoop):
         verify_rounds = 0
         repeats: dict[str, int] = {}
         broken: dict[str, int] = {}
+        # "Vérifie ce fichier": a judgment, its steps may only read.
+        review_only = self.turn_check is not None and asks_review(text)
+        refused_writes = 0
         try:
             limit = self.conf.max_iterations
             steps = (itertools.count(1) if limit is None
@@ -612,6 +619,23 @@ class ChatSession(AgentLoop):
                         {"role": "user", "content": DEMO_MESSAGE},
                     ]
                     continue
+                if answer is None and review_only:
+                    extracted = extract_code(result.text)
+                    code = extracted.code if extracted is not None else ""
+                    if changes_files(code, tool_calls(code,
+                                                      self.tool_names)):
+                        refused_writes += 1
+                        if refused_writes > 2:
+                            answer = ("[turn stopped: the agent kept trying "
+                                      "to change files when only a "
+                                      "judgment was asked]")
+                            break
+                        show_step(step, code, REVIEW_ONLY_MESSAGE)
+                        messages += [
+                            {"role": "assistant", "content": result.text},
+                            {"role": "user", "content": REVIEW_ONLY_MESSAGE},
+                        ]
+                        continue
                 if answer is None:
                     code, observation, answer = self.execute(result.text)
                     injection = INJECTION.search(observation)
@@ -709,7 +733,9 @@ class ChatSession(AgentLoop):
                             break
                         unverified = UNVERIFIED_MESSAGE.format(
                             verified=VERIFIED, reason=reason)
-                    if (not self.check_work or not acted
+                    # The check asks to fix what is missing: not for a
+                    # judgment.
+                    if (not self.check_work or not acted or review_only
                             or checks >= CHAT_MAX_CHECKS):
                         if checks:
                             answer += (f"\n\n[non verifie apres {checks} "
