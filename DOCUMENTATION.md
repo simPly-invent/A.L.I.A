@@ -379,24 +379,23 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
 - **Text.** `SpeechStream` queues each complete line, and inside the line
   being written each finished sentence, so the first sentence is read before
   the answer is complete.
-- **Pieces.** `produce` cuts the text at pause marks. For XTTS, pieces under
-  `XTTS_MIN_CHARS` are merged with the next: on a piece of a few words XTTS
-  tends to hum.
+- **Pieces.** `produce` cuts the text at pause marks for Piper. XTTS gets
+  the whole answer as one piece, without the marks: fed sentence by
+  sentence, or streamed in chunks, it lost its diction.
 - **Synthesis.** Piper yields whole sentences (trimmed of their silences).
-  XTTS streams its audio (`inference_stream`); since it runs about 25 %
-  slower than real time on MPS, a sentence starts playing once that share of
-  it is buffered. Each piece's audio is capped by its text length, cutting a
-  hum.
-- **Check.** XTTS sometimes invents syllables or hums after the text. The
-  audio of a piece beyond `XTTS_CHECK_SHARE` of its expected length is held
-  back until the piece is done; Whisper (the model of `/talk`, on the CPU)
-  then transcribes the whole piece with word timestamps, `spoken_end` aligns
-  what it heard with the text (`difflib`), and the audio is cut at the first
-  silence after the text's last word when words follow it or the sound goes
-  on `CHECK_HUM_SECONDS` past it. When Whisper did not recognize the end of
-  the text, nothing is cut. Off with `ALIA_TTS_CHECK=0`, or when Whisper was
-  not downloaded (`make voice`); it never catches invented syllables in the
-  middle of a sentence, already played by then.
+  XTTS synthesizes the whole text in one `inference` call, splitting its
+  sentences itself (`enable_text_splitting`); the audio is capped by the
+  text length, cutting a hum. The voice starts once the whole answer is
+  synthesized: a little longer than reading it, since XTTS runs about
+  25 % slower than real time on MPS.
+- **Check.** XTTS sometimes invents syllables or hums after the text.
+  Whisper (the model of `/talk`, on the CPU) transcribes the audio with
+  word timestamps, `spoken_end` aligns what it heard with the text
+  (`difflib`), and the audio is cut at the first silence after the text's
+  last word when words follow it or the sound goes on `CHECK_HUM_SECONDS`
+  past it. When Whisper did not recognize the end of the text, nothing is
+  cut. Off with `ALIA_TTS_CHECK=0`, or when Whisper was not downloaded
+  (`make voice`); it only checks the end of the answer.
 - **Playback.** The audio goes straight to the sound card through
   `sounddevice`, with no player to start, so no gap between sentences;
   `afplay` is the fallback. `stop()` cuts a reading at once; `speaking()`
@@ -405,8 +404,9 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   streamed answer, `done()` finishes that reading at the end of the turn, or
   reads the whole answer when it was not streamed.
 
-Measured on an Apple Silicon Mac: first sound about 0.3 s after the first
-sentence is written with Piper, about 2.7 s with XTTS.
+Measured on an Apple Silicon Mac, before XTTS got the whole answer: first
+sound about 0.3 s after the first sentence is written with Piper, about
+2.7 s with XTTS.
 
 ## 9. Voice input: /talk
 
@@ -447,10 +447,8 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    after the end of a sentence. A trailing "point" or "point final", when
    Whisper hears it, is removed. (A spoken "point" cannot be the only
    signal: alone, Whisper hears it as punctuation or another word.)
-6. **Muting.** The microphone is closed while alia thinks or its voice
-   warms up. While he speaks it stays open only with headphones, to let the
-   user interrupt him (7.); through speakers it is closed, or alia would
-   hear himself. A Bluetooth headset's microphone is not used by default:
+6. **Muting.** The microphone is closed while alia thinks, speaks or its
+   voice warms up: she is never cut off, and never hears herself. A Bluetooth headset's microphone is not used by default:
    open, it switches the headset to its phone profile (24 kHz instead of
    48 kHz on AirPods).
 7. **Spoken turns.** A message sent from `/talk` is spoken
@@ -462,12 +460,7 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    (`on_progress`), and the TUI reveals the text up to there over that time.
    Code and other unread parts appear at once. When the reading ends, the
    answer is shown formatted (markdown). Typed messages are not affected.
-8. **Interrupting.** While alia speaks (with headphones), speech louder
-   than usual for about 0.25 s (`BARGE_RATIO`, `BARGE_BLOCKS`) cuts him off:
-   the voice stops, a turn still being written is interrupted, what was
-   written stays shown marked "interrompu", and the words that interrupted
-   him start the next message.
-9. **Ending by voice.** A message that is only a farewell ("Au revoir
+8. **Ending by voice.** A message that is only a farewell ("Au revoir
    Alia", "Bonne nuit Alia", "Fin de l'écoute", "Stop", `FAREWELL`)
    ends `/talk`: alia answers "Au revoir, monsieur." and the prompt comes
    back. A sentence that merely contains "au revoir" is a normal message;

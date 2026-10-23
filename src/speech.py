@@ -58,26 +58,19 @@ PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 PIPER_LENGTH_SCALE = 0.9
 ENGINE_ENV = "ALIA_TTS"
 XTTS_SPEED = 1.1
-# XTTS hums on very short inputs: sentences under XTTS_MIN_CHARS are
-# merged with the next, and the audio is capped by the text length.
-XTTS_MIN_CHARS = 30
+# XTTS gets the whole answer in one call, never sentence by sentence nor
+# streamed in chunks: cut up, it loses its diction. The audio is capped
+# by the text length, cutting a hum.
 XTTS_TEMPERATURE = 0.65
 XTTS_TOP_P = 0.8
 XTTS_SECONDS_PER_CHAR = 0.11
 XTTS_EXTRA_SECONDS = 1.0
-# XTTS streams about 25% slower than real time on MPS: that share of a
-# sentence is buffered before it plays.
-XTTS_STREAM_CHUNK = 20
-XTTS_PREBUFFER_SECONDS = 0.6
-XTTS_PREBUFFER_SHARE = 0.25
 XTTS_SPOKEN_SECONDS_PER_CHAR = 0.065
 XTTS_RATE = 24000
-# What XTTS said, checked by Whisper: the audio beyond XTTS_CHECK_SHARE of
-# a piece's expected length waits until Whisper heard the whole piece, and
-# what follows the text's last word (invented syllables, a hum) is cut.
-# ALIA_TTS_CHECK=0 turns it off; without Whisper (`make voice`) it is off.
+# What XTTS said, checked by Whisper: what follows the text's last word
+# (invented syllables, a hum) is cut. ALIA_TTS_CHECK=0 turns it off;
+# without Whisper (`make voice`) it is off.
 CHECK_ENV = "ALIA_TTS_CHECK"
-XTTS_CHECK_SHARE = 0.8
 CHECK_RATE = 16000
 # Whisper times the end of a word short: the cut goes to the first
 # silence of CHECK_GAP_SECONDS after it, at most CHECK_TAIL_SECONDS later.
@@ -319,10 +312,8 @@ def load_xtts() -> None:
         speaker = tuple(value.to("mps") for value in latents.values())
         warm_step(2)
         for _ in range(WARM_PASSES):
-            for _chunk in model.inference_stream(
-                    "Bonjour, je suis prêt.", "fr", *speaker,
-                    stream_chunk_size=XTTS_STREAM_CHUNK, speed=XTTS_SPEED):
-                pass
+            model.inference("Bonjour, je suis prête.", "fr", *speaker,
+                            speed=XTTS_SPEED)
         torch.mps.synchronize()
     finally:
         logging.disable(logging.NOTSET)
@@ -593,41 +584,26 @@ def int16(audio: Any) -> Any:
 
 
 def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
-    """16-bit mono audio of `text` as it is produced, its rate, and
-    whether it is a whole sentence (Piper) or a piece of one (XTTS)."""
+    """16-bit mono audio of `text`, its rate, and whether it is a whole
+    sentence (Piper) or the whole text in one piece (XTTS)."""
     if engine == "xtts":
         model, speaker = xtts_model()
         limit = int((XTTS_EXTRA_SECONDS + len(text) * XTTS_SECONDS_PER_CHAR)
                     * XTTS_RATE)
-        prebuffer = int(max(XTTS_PREBUFFER_SECONDS, XTTS_PREBUFFER_SHARE
-                            * XTTS_SPOKEN_SECONDS_PER_CHAR * len(text))
-                        * XTTS_RATE)
-        # Beyond `hold`, the audio waits for the check of the whole piece.
-        hold = (int(XTTS_CHECK_SHARE * XTTS_SPOKEN_SECONDS_PER_CHAR
-                    * len(text) * XTTS_RATE)
-                if checker() is not None else limit)
-        said = np.zeros(0, dtype=np.int16)
-        sent = 0
-        for chunk in model.inference_stream(
-                text, "fr", *speaker, stream_chunk_size=XTTS_STREAM_CHUNK,
-                speed=XTTS_SPEED, temperature=XTTS_TEMPERATURE,
-                top_p=XTTS_TOP_P, enable_text_splitting=True):
-            audio = int16(chunk.detach().cpu())[:max(0, limit - len(said))]
-            said = np.concatenate([said, audio])
-            free = min(len(said), hold)
-            if free > sent and (sent or free >= prebuffer):
-                yield said[sent:free], XTTS_RATE, False
-                sent = free
-            if len(said) >= limit:
-                break
+        wav = model.inference(
+            text, "fr", *speaker, speed=XTTS_SPEED,
+            temperature=XTTS_TEMPERATURE, top_p=XTTS_TOP_P,
+            enable_text_splitting=True)["wav"]
+        if hasattr(wav, "cpu"):
+            wav = wav.detach().cpu()
+        said = int16(wav)[:limit]
         end = len(said)
-        if end > hold:
-            try:
-                end = spoken_end(said, text) or end
-            except Exception:  # noqa: BLE001, S110  (unchecked beats unread)
-                pass
-        if end > sent:
-            yield said[sent:end], XTTS_RATE, False
+        try:
+            end = spoken_end(said, text) or end
+        except Exception:  # noqa: BLE001, S110  (unchecked beats unread)
+            pass
+        if end:
+            yield said[:end], XTTS_RATE, False
         return
     from piper import SynthesisConfig
     config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
@@ -639,10 +615,9 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
 def pieces(engine: str,
            text: str) -> Iterator[tuple[str, float, int, int]]:
     """The pieces of `text` between pause marks, each with the pause
-    after it. For XTTS only sentence ends split, and a piece shorter than
-    XTTS_MIN_CHARS goes on with the next one. Pieces with nothing to say
-    (an empty line, a lone bracket) are left out, pause included, so they
-    never make the voice wait."""
+    after it. For XTTS the whole text is one piece, without the marks.
+    Pieces with nothing to say (an empty line, a lone bracket) are left
+    out, pause included, so they never make the voice wait."""
     parts = PAUSE_MARKS.split(text)
     pending = ""
     start = position = 0
@@ -652,8 +627,7 @@ def pieces(engine: str,
         position += len(piece) + len(mark)
         if engine == "xtts":
             pending += piece
-            if mark and (mark != LONG_PAUSE
-                         or len(pending.strip()) < XTTS_MIN_CHARS):
+            if index + 2 < len(parts):
                 continue
             piece, pending = pending, ""
         if re.search(r"\w", piece):
@@ -694,21 +668,13 @@ def int16_bytes(audio: Any) -> bytes:
 
 def ready_part(engine: str, text: str, final: bool) -> tuple[str, str]:
     """What of the text received so far can be synthesized now, and the
-    rest: up to a sentence end. For XTTS, only up to where the pieces
-    merged by pieces() are long enough not to hum: a short sentence last
-    waits for the next one, as it would with the whole answer."""
+    rest: up to a sentence end. XTTS waits for the whole text."""
     if final:
         return text, ""
-    if engine != "xtts":
-        end = text.rfind(LONG_PAUSE)
-        return (text[:end + 1], text[end + 1:]) if end >= 0 else ("", text)
-    cut, length, start = -1, 0, 0
-    for match in re.finditer(LONG_PAUSE, text):
-        length += len(PAUSE_MARKS.sub("", text[start:match.start()]).strip())
-        start = match.end()
-        if length >= XTTS_MIN_CHARS:
-            cut, length = match.start(), 0
-    return (text[:cut + 1], text[cut + 1:]) if cut >= 0 else ("", text)
+    if engine == "xtts":
+        return "", text
+    end = text.rfind(LONG_PAUSE)
+    return (text[:end + 1], text[end + 1:]) if end >= 0 else ("", text)
 
 
 def next_text(texts: queue.Queue[Text | None],
