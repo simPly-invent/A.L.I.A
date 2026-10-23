@@ -13,6 +13,7 @@ ALIA_VOICE), `espeak` elsewhere.
 """
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import itertools
 import json
@@ -70,6 +71,23 @@ XTTS_STREAM_CHUNK = 20
 XTTS_PREBUFFER_SECONDS = 0.6
 XTTS_PREBUFFER_SHARE = 0.25
 XTTS_SPOKEN_SECONDS_PER_CHAR = 0.065
+XTTS_RATE = 24000
+# What XTTS said, checked by Whisper: the audio beyond XTTS_CHECK_SHARE of
+# a piece's expected length waits until Whisper heard the whole piece, and
+# what follows the text's last word (invented syllables, a hum) is cut.
+# ALIA_TTS_CHECK=0 turns it off; without Whisper (`make voice`) it is off.
+CHECK_ENV = "ALIA_TTS_CHECK"
+XTTS_CHECK_SHARE = 0.8
+CHECK_RATE = 16000
+# Whisper times the end of a word short: the cut goes to the first
+# silence of CHECK_GAP_SECONDS after it, at most CHECK_TAIL_SECONDS later.
+CHECK_TAIL_SECONDS = 0.6
+CHECK_GAP_SECONDS = 0.06
+# Cut when nothing more is heard but the audio goes on this long.
+CHECK_HUM_SECONDS = 0.8
+# The last word heard must be one of the text's last CHECK_END_WORDS:
+# otherwise Whisper misheard the end, and nothing is cut.
+CHECK_END_WORDS = 2
 # Warm-up steps: label, progress at their end, expected seconds.
 WARM_STEPS = (("chargement de PyTorch", 0.1, 5),
               ("chargement du modele XTTS", 0.75, 45),
@@ -238,6 +256,7 @@ def download_voices() -> None:
 _xtts: dict[str, Any] = {"model": None, "speaker": None, "step": None,
                          "since": 0.0, "error": ""}
 _xtts_lock = threading.Lock()
+_check_lock = threading.Lock()
 
 
 def safe_progress_bars() -> None:
@@ -337,6 +356,81 @@ def warm_xtts() -> None:
         xtts_model()
     except Exception:  # noqa: BLE001
         return
+    checker()
+
+
+@cache
+def checker() -> Any:
+    """Whisper, to hear what XTTS said; None when ALIA_TTS_CHECK=0 or
+    when it was not downloaded: it is never downloaded here."""
+    if os.environ.get(CHECK_ENV, "1") == "0":
+        return None
+    try:
+        from faster_whisper.utils import download_model
+
+        from .listen import STT_MODEL, whisper_model
+        download_model(STT_MODEL, local_files_only=True)
+        return whisper_model()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def next_silence(audio: Any, start: int) -> int:
+    """The first silence in `audio` from `start`, or CHECK_TAIL_SECONDS
+    after it."""
+    gap = int(CHECK_GAP_SECONDS * XTTS_RATE)
+    stop = min(len(audio), start + int(CHECK_TAIL_SECONDS * XTTS_RATE))
+    quiet = abs(audio[start:stop].astype(np.int32)) < SILENCE_LEVEL
+    run = 0
+    for index, still in enumerate(quiet):
+        run = run + 1 if still else 0
+        if run == gap:
+            return start + index + 1
+    return stop
+
+
+def spoken_end(audio: Any, text: str) -> int | None:
+    """Where, in `audio`, XTTS's reading of `text` should stop: just
+    after the text's last word, when Whisper hears words after it or the
+    audio goes on well past it. None to keep it all, also when Whisper
+    did not recognize the end of the text."""
+    model = checker()
+    expected = words(text)
+    if model is None or not expected or not len(audio):
+        return None
+    samples = audio.astype(np.float32) / 32768
+    at = np.arange(0, len(samples), XTTS_RATE / CHECK_RATE)
+    resampled = np.interp(at, np.arange(len(samples)),
+                          samples).astype(np.float32)
+    with _check_lock:
+        segments, _ = model.transcribe(
+            resampled, language="fr", beam_size=1, word_timestamps=True,
+            condition_on_previous_text=False, vad_filter=False)
+        heard = [(token, word.end) for segment in segments
+                 for word in segment.words or []
+                 for token in words(word.word)]
+    matcher = difflib.SequenceMatcher(None, expected,
+                                      [token for token, _ in heard],
+                                      autojunk=False)
+    blocks = [block for block in matcher.get_matching_blocks() if block.size]
+    if not blocks:
+        return None
+    last = blocks[-1]
+    if last.a + last.size < len(expected) - CHECK_END_WORDS + 1:
+        return None
+    # The text's last words Whisper got wrong are the words heard next.
+    missing = len(expected) - last.a - last.size
+    end = min(len(heard), last.b + last.size + missing)
+    cut = next_silence(audio, int(heard[end - 1][1] * XTTS_RATE))
+    invented = len(heard) > end
+    if cut >= len(audio) or (not invented and len(audio) - cut
+                             < CHECK_HUM_SECONDS * XTTS_RATE):
+        return None
+    return cut
 
 
 def trimmed(audio: Any, rate: int) -> bytes:
@@ -498,29 +592,33 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
     if engine == "xtts":
         model, speaker = xtts_model()
         limit = int((XTTS_EXTRA_SECONDS + len(text) * XTTS_SECONDS_PER_CHAR)
-                    * 24000)
+                    * XTTS_RATE)
         prebuffer = int(max(XTTS_PREBUFFER_SECONDS, XTTS_PREBUFFER_SHARE
                             * XTTS_SPOKEN_SECONDS_PER_CHAR * len(text))
-                        * 24000)
-        waiting: list[Any] = []
-        sent = total = 0
+                        * XTTS_RATE)
+        # Beyond `hold`, the audio waits for the check of the whole piece.
+        hold = (int(XTTS_CHECK_SHARE * XTTS_SPOKEN_SECONDS_PER_CHAR
+                    * len(text) * XTTS_RATE)
+                if checker() is not None else limit)
+        said = np.zeros(0, dtype=np.int16)
+        sent = 0
         for chunk in model.inference_stream(
                 text, "fr", *speaker, stream_chunk_size=XTTS_STREAM_CHUNK,
                 speed=XTTS_SPEED, temperature=XTTS_TEMPERATURE,
                 top_p=XTTS_TOP_P, enable_text_splitting=True):
-            audio = int16(chunk.detach().cpu())
-            if total + len(audio) > limit:
-                audio = audio[:max(0, limit - total)]
-            total += len(audio)
-            waiting.append(audio)
-            buffered = sum(len(part) for part in waiting)
-            if sent or buffered >= prebuffer:
-                yield np.concatenate(waiting), 24000, False
-                sent, waiting = sent + buffered, []
-            if total >= limit:
+            audio = int16(chunk.detach().cpu())[:max(0, limit - len(said))]
+            said = np.concatenate([said, audio])
+            free = min(len(said), hold)
+            if free > sent and (sent or free >= prebuffer):
+                yield said[sent:free], XTTS_RATE, False
+                sent = free
+            if len(said) >= limit:
                 break
-        if waiting:
-            yield np.concatenate(waiting), 24000, False
+        end = len(said)
+        if end > hold:
+            end = spoken_end(said, text) or end
+        if end > sent:
+            yield said[sent:end], XTTS_RATE, False
         return
     from piper import SynthesisConfig
     config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
