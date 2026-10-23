@@ -379,15 +379,17 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
 - **Text.** `SpeechStream` queues each complete line, and inside the line
   being written each finished sentence, so the first sentence is read before
   the answer is complete.
-- **Pieces.** `produce` cuts the text at pause marks for Piper. XTTS gets
-  the whole answer as one piece, without the marks: fed sentence by
-  sentence, or streamed in chunks, it lost its diction.
+- **Pieces.** `produce` cuts the text at pause marks for Piper. XTTS waits
+  for the whole answer, then gets its sentences grouped into pieces of at
+  most `XTTS_PIECE_CHARS` (250; its limit in French is 273), the first one
+  shorter (`XTTS_FIRST_PIECE_CHARS`) for the voice to start sooner; a
+  sentence is never cut, and a last piece under `XTTS_MIN_CHARS` goes with
+  the one before (XTTS hums on very short inputs).
 - **Synthesis.** Piper yields whole sentences (trimmed of their silences).
-  XTTS synthesizes the whole text in one `inference` call, splitting its
-  sentences itself (`enable_text_splitting`); the audio is capped by the
-  text length, cutting a hum. The voice starts once the whole answer is
-  synthesized: a little longer than reading it, since XTTS runs about
-  25 % slower than real time on MPS.
+  XTTS synthesizes each piece in one `inference` call, never streamed in
+  chunks of tokens: their joins broke its diction. The next piece is
+  synthesized while one plays; each piece's audio is capped by its text
+  length, cutting a hum.
 - **Check.** XTTS sometimes invents syllables or hums after the text.
   Whisper (the model of `/talk`, on the CPU) transcribes the audio with
   word timestamps, `spoken_end` aligns what it heard with the text
@@ -395,7 +397,7 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   last word when words follow it or the sound goes on `CHECK_HUM_SECONDS`
   past it. When Whisper did not recognize the end of the text, nothing is
   cut. Off with `ALIA_TTS_CHECK=0`, or when Whisper was not downloaded
-  (`make voice`); it only checks the end of the answer.
+  (`make voice`); it checks the end of each piece.
 - **Playback.** The audio goes straight to the sound card through
   `sounddevice`, with no player to start, so no gap between sentences;
   `afplay` is the fallback. `stop()` cuts a reading at once; `speaking()`
@@ -404,9 +406,9 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   streamed answer, `done()` finishes that reading at the end of the turn, or
   reads the whole answer when it was not streamed.
 
-Measured on an Apple Silicon Mac, before XTTS got the whole answer: first
-sound about 0.3 s after the first sentence is written with Piper, about
-2.7 s with XTTS.
+Measured on an Apple Silicon Mac, when XTTS still streamed sentence by
+sentence: first sound about 0.3 s after the first sentence is written with
+Piper, about 2.7 s with XTTS.
 
 ## 9. Voice input: /talk
 

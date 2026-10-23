@@ -58,9 +58,15 @@ PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 PIPER_LENGTH_SCALE = 0.9
 ENGINE_ENV = "ALIA_TTS"
 XTTS_SPEED = 1.1
-# XTTS gets the whole answer in one call, never sentence by sentence nor
-# streamed in chunks: cut up, it loses its diction. The audio is capped
-# by the text length, cutting a hum.
+# XTTS gets whole sentences, grouped up to XTTS_PIECE_CHARS (its limit
+# in French is 273), each piece in one call, never streamed in chunks:
+# cut up, it loses its diction. The first piece is shorter, for the voice
+# to start sooner; the next one is synthesized while it plays. A last
+# piece under XTTS_MIN_CHARS goes with the one before: XTTS hums on very
+# short inputs. The audio is capped by the text length, cutting a hum.
+XTTS_PIECE_CHARS = 250
+XTTS_FIRST_PIECE_CHARS = 120
+XTTS_MIN_CHARS = 30
 XTTS_TEMPERATURE = 0.65
 XTTS_TOP_P = 0.8
 XTTS_SECONDS_PER_CHAR = 0.11
@@ -585,7 +591,7 @@ def int16(audio: Any) -> Any:
 
 def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
     """16-bit mono audio of `text`, its rate, and whether it is a whole
-    sentence (Piper) or the whole text in one piece (XTTS)."""
+    sentence (Piper) or a piece of several, in one call (XTTS)."""
     if engine == "xtts":
         model, speaker = xtts_model()
         limit = int((XTTS_EXTRA_SECONDS + len(text) * XTTS_SECONDS_PER_CHAR)
@@ -615,27 +621,57 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
 def pieces(engine: str,
            text: str) -> Iterator[tuple[str, float, int, int]]:
     """The pieces of `text` between pause marks, each with the pause
-    after it. For XTTS the whole text is one piece, without the marks.
-    Pieces with nothing to say (an empty line, a lone bracket) are left
-    out, pause included, so they never make the voice wait."""
+    after it; for XTTS, its sentences grouped (xtts_pieces). Pieces with
+    nothing to say (an empty line, a lone bracket) are left out, pause
+    included, so they never make the voice wait."""
+    if engine == "xtts":
+        yield from xtts_pieces(text)
+        return
     parts = PAUSE_MARKS.split(text)
-    pending = ""
     start = position = 0
     for index in range(0, len(parts), 2):
         mark = parts[index + 1] if index + 1 < len(parts) else ""
         piece = parts[index]
         position += len(piece) + len(mark)
-        if engine == "xtts":
-            pending += piece
-            if index + 2 < len(parts):
-                continue
-            piece, pending = pending, ""
         if re.search(r"\w", piece):
             yield piece, {LONG_PAUSE: LONG_PAUSE_SECONDS,
                           SHORT_PAUSE: SHORT_PAUSE_SECONDS,
                           ASIDE_PAUSE: ASIDE_PAUSE_SECONDS,
                           }.get(mark, PAUSE_SECONDS), start, position
         start = position
+
+
+def xtts_pieces(text: str) -> Iterator[tuple[str, float, int, int]]:
+    """The sentences of `text`, without the pause marks, grouped into
+    pieces of at most XTTS_PIECE_CHARS (XTTS_FIRST_PIECE_CHARS for the
+    first); a longer sentence is a piece alone, never cut."""
+    parts = PAUSE_MARKS.split(text)
+    said: list[tuple[str, int, int]] = []    # (sentence, start, stop)
+    pending = ""
+    start = position = 0
+    for index in range(0, len(parts), 2):
+        mark = parts[index + 1] if index + 1 < len(parts) else ""
+        pending += parts[index]
+        position += len(parts[index]) + len(mark)
+        if mark == LONG_PAUSE or index + 2 >= len(parts):
+            if re.search(r"\w", pending):
+                said.append((pending.strip(), start, position))
+            pending, start = "", position
+    groups: list[list[Any]] = []
+    for sentence, begin, end in said:
+        limit = XTTS_PIECE_CHARS if len(groups) > 1 else (
+            XTTS_FIRST_PIECE_CHARS if groups else 0)
+        if groups and len(groups[-1][0]) + 1 + len(sentence) <= limit:
+            groups[-1][0] += " " + sentence
+            groups[-1][2] = end
+        else:
+            groups.append([sentence, begin, end])
+    if len(groups) > 1 and len(groups[-1][0]) < XTTS_MIN_CHARS:
+        last = groups.pop()
+        groups[-1][0] += " " + last[0]
+        groups[-1][2] = last[2]
+    for piece, begin, end in groups:
+        yield piece, PAUSE_SECONDS, begin, end
 
 
 def sentences(engine: str, text: str,
