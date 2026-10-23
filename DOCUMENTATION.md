@@ -223,6 +223,16 @@ short:
   packages, compiles and runs programs, runs shell commands, reports
   diagnostics, reads the saved conversations, and reads images. Calls cross from the sandbox to the parent process through a
   queue and a bridge thread.
+- **One sandbox per language.** `run_code` runs each language (C, C++,
+  Rust, Go, Java, JavaScript, Python, Bash) in its own directory, under a
+  root made on first use (`alia-sandbox-*` in the temporary directory) and
+  removed when the server exits. A language's files stay there for the
+  session: a header written in one call is still compiled with the next
+  one, until `reset=True`. Each program runs with that directory as its
+  HOME and temporary directory (rustup still finds its toolchains), and
+  under its language's limits, `LANGUAGE_LIMITS`: memory (none for the
+  JVM, V8 and Go, which reserve a lot up front), default run time, file
+  size.
 - **No sandbox for a read-only turn.** A turn that only checks, searches
   or explains (`asks_read_only`, 3.2) runs no code: `Sandbox.read_directly`
   (`src/sandbox/direct.py`) accepts a step only made of reading-tool calls

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import atexit
 import difflib
 import fnmatch
 import json
@@ -154,12 +155,24 @@ LANGUAGE_ALIASES = {
     "js": "javascript", "node": "javascript", "py": "python",
     "sh": "bash", "shell": "bash",
 }
-# Natively compiled programs get a memory cap; runtimes that reserve a lot
-# of virtual memory up front (JVM, V8, Go) would not even start under one.
-MEMORY_CAPPED = frozenset({"c", "cpp", "rust"})
-RUN_MEMORY_MB = 1024
-RUN_FILE_MB = 64
-DEFAULT_RUN_TIMEOUT = 10
+# One sandbox per language: its own directory, kept for the session (the
+# files of a call stay for the next ones, until reset=True), its own HOME
+# and temporary directory, and its own limits: (memory in MB, default
+# seconds of run, MB a file may reach). Runtimes that reserve a lot of
+# virtual memory up front (JVM, V8, Go) get no memory cap: they would not
+# even start under one.
+LANGUAGE_LIMITS: dict[str, tuple[int | None, int, int]] = {
+    "c": (1024, 10, 64),
+    "cpp": (1024, 10, 64),
+    "rust": (1024, 10, 64),
+    "go": (None, 10, 64),
+    "java": (None, 15, 64),
+    "javascript": (None, 10, 64),
+    "python": (2048, 10, 64),
+    "bash": (512, 10, 16),
+}
+# A sandbox's own files (HOME caches, temporary files): never compiled.
+SPACE_DIRS = (".home", ".tmp")
 # Suffix -> checker commands, the first installed one wins. They print
 # nothing on a clean file. "{file}" is the file relative to the root,
 # "{includes}" the -I flags of a C/C++ project, "{tmp}" a scratch directory.
@@ -232,6 +245,18 @@ def package_manager() -> tuple[str, str | None]:
         if manager != "brew" and shutil.which(manager):
             return name, manager
     return name, "brew" if shutil.which("brew") else None
+
+
+def space_env(space: Path) -> dict[str, str]:
+    """The environment of a program run in `space`: its own HOME and
+    temporary directory. Toolchain managers that keep their toolchains in
+    the real HOME (rustup) still find them."""
+    home = Path.home()
+    return {**os.environ,
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME",
+                                          str(home / ".rustup")),
+            "CARGO_HOME": os.environ.get("CARGO_HOME", str(home / ".cargo")),
+            "HOME": str(space / ".home"), "TMPDIR": str(space / ".tmp")}
 
 
 def install_hint(program: str) -> str:
@@ -387,6 +412,8 @@ class MCPServerWorkspace:
         # past turn: path -> (content before, content after), for undo().
         self.turn_changes: dict[Path, str | None] = {}
         self.turns: list[dict[Path, tuple[str | None, str | None]]] = []
+        # Root of the per-language sandboxes of run_code, made on first use.
+        self.spaces: Path | None = None
         self.mcp = MCPServer("Workspace-tools")
         self.register_tools()
         self.register_resources()
@@ -1118,12 +1145,15 @@ class MCPServerWorkspace:
         missing = sorted(set(LANGUAGES) - set(installed))
         description = (
             f"Compile and run a program written in one of: "
-            f"{', '.join(installed) or '(none)'}, in a fresh temporary "
-            "directory outside the project, and return the compiler's "
+            f"{', '.join(installed) or '(none)'}, in that language's own "
+            "sandbox outside the project, and return the compiler's "
             "warnings and errors, the program's stdout, stderr and exit "
-            "code (a crash such as a segfault is named). Use it to test C, "
-            "C++, Rust, Go, Java, ... code; to build the project itself, "
-            "run its own build command (make, cargo, ...) instead."
+            "code (a crash such as a segfault is named). Each language has "
+            "its own sandbox directory, kept for the session: the files of "
+            "a call stay there for the next calls in that language (and are "
+            "compiled with them) until reset=True. Use it to test C, C++, "
+            "Rust, Go, Java, ... code; to build the project itself, run its "
+            "own build command (make, cargo, ...) instead."
             + (f" Not installed: {', '.join(missing)}." if missing else "")
             + "\n\n"
             "Args:\n"
@@ -1137,8 +1167,9 @@ class MCPServerWorkspace:
             "-fsanitize=address\".\n"
             "    files: Other files next to the main one, {name: content} "
             "(headers, modules, input files); sources are compiled too.\n"
-            "    timeout: Seconds the program may run (the build has its "
-            "own, longer limit).\n"
+            "    timeout: Seconds the program may run (default: the "
+            "language's own limit; the build has its own, longer one).\n"
+            "    reset: Empty this language's sandbox first.\n"
         )
 
         @self.mcp.tool(description=description)
@@ -1149,7 +1180,8 @@ class MCPServerWorkspace:
             args: str = "",
             flags: str = "",
             files: dict[str, str] | None = None,
-            timeout: int = DEFAULT_RUN_TIMEOUT,
+            timeout: int | None = None,
+            reset: bool = False,
         ) -> str:
             name = language.strip().lower()
             name = LANGUAGE_ALIASES.get(name, name)
@@ -1161,9 +1193,11 @@ class MCPServerWorkspace:
                 program_args = shlex.split(args)
             except ValueError as e:
                 return f"Error: cannot parse flags or args: {e}"
+            if timeout is None:
+                timeout = LANGUAGE_LIMITS[name][1]
             timeout = max(1, min(timeout, self.timeout_timer))
             return self._run_code(name, code, files or {}, stdin,
-                                  program_args, extra_flags, timeout)
+                                  program_args, extra_flags, timeout, reset)
 
     @staticmethod
     def _program(candidates: str) -> str | None:
@@ -1180,38 +1214,62 @@ class MCPServerWorkspace:
                 return str(Path(own_bin) / program)
         return None
 
+    def _space(self, language: str, reset: bool) -> Path:
+        """The sandbox directory of `language`, created on first use, in
+        a root removed when the server exits."""
+        if self.spaces is None:
+            self.spaces = Path(tempfile.mkdtemp(prefix="alia-sandbox-"))
+            atexit.register(shutil.rmtree, self.spaces, ignore_errors=True)
+        space = (self.spaces / language).resolve()
+        if reset and space.exists():
+            shutil.rmtree(space)
+        for name in SPACE_DIRS:
+            (space / name).mkdir(parents=True, exist_ok=True)
+        return space
+
     def _run_code(self, language: str, code: str, files: dict[str, str],
                   stdin: str, args: list[str], flags: list[str],
-                  timeout: int) -> str:
-        """Write the sources to a temporary directory, build, then run."""
+                  timeout: int, reset: bool = False) -> str:
+        """Write the sources to the language's sandbox, build, then run."""
         suffixes, main_file, build, run = LANGUAGES[language]
-        with tempfile.TemporaryDirectory(prefix="alia-run-") as tmp:
-            workdir = Path(tmp).resolve()
-            for filename, content in {**files, main_file: code}.items():
-                path = (workdir / filename).resolve()
-                if workdir not in path.parents:
-                    return f"Error: {filename} is outside the build directory."
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content)
-            parts: list[str] = []
-            if build is not None:
-                argv = self._build_argv(build, workdir, suffixes, flags)
-                if argv is None:
-                    return install_hint(build[0].split("|")[0])
-                output, built = self._run_limited(
-                    argv, workdir, "", self.timeout_timer, None)
-                if output:
-                    parts.append(f"---- build ({argv[0]}) ----\n{output}")
-                if not built:
-                    parts.append("Build failed, the program did not run.")
-                    return "\n".join(parts)
-            elif self._program(run[0]) is None:
-                return install_hint(run[0])
-            memory = RUN_MEMORY_MB if language in MEMORY_CAPPED else None
-            output, _ = self._run_limited(run + args, workdir, stdin,
-                                          timeout, memory)
-            parts.append(f"---- run ----\n{output or '(no output)'}")
-            return "\n".join(parts)
+        memory, _, file_mb = LANGUAGE_LIMITS[language]
+        workdir = self._space(language, reset)
+        for filename, content in {**files, main_file: code}.items():
+            path = (workdir / filename).resolve()
+            if workdir not in path.parents:
+                return f"Error: {filename} is outside the {language} sandbox."
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        parts: list[str] = []
+        kept = self._space_files(workdir)
+        if len(kept) > 1:
+            parts.append(f"---- {language} sandbox: {', '.join(kept)} ----")
+        if build is not None:
+            argv = self._build_argv(build, workdir, suffixes, flags)
+            if argv is None:
+                return install_hint(build[0].split("|")[0])
+            output, built = self._run_limited(
+                argv, workdir, "", self.timeout_timer, None, file_mb)
+            if output:
+                parts.append(f"---- build ({argv[0]}) ----\n{output}")
+            if not built:
+                parts.append("Build failed, the program did not run.")
+                return "\n".join(parts)
+        elif self._program(run[0]) is None:
+            return install_hint(run[0])
+        output, _ = self._run_limited(run + args, workdir, stdin,
+                                      timeout, memory, file_mb)
+        parts.append(f"---- run ----\n{output or '(no output)'}")
+        return "\n".join(parts)
+
+    @staticmethod
+    def _space_files(workdir: Path) -> list[str]:
+        """The files written in a sandbox, without its own directories
+        and the built program."""
+        return sorted(
+            str(path.relative_to(workdir)) for path in workdir.rglob("*")
+            if path.is_file() and path.name not in ("main", "Main.class")
+            and path.relative_to(workdir).parts[0] not in SPACE_DIRS)
 
     def _build_argv(self, build: list[str], workdir: Path,
                     suffixes: tuple[str, ...],
@@ -1223,6 +1281,7 @@ class MCPServerWorkspace:
         sources = sorted(
             str(path.relative_to(workdir)) for path in workdir.rglob("*")
             if path.suffix in suffixes
+            and path.relative_to(workdir).parts[0] not in SPACE_DIRS
         )
         argv = [compiler]
         for word in build[1:]:
@@ -1235,8 +1294,11 @@ class MCPServerWorkspace:
         return argv
 
     def _run_limited(self, argv: list[str], cwd: Path, stdin: str,
-                     timeout: int, memory_mb: int | None) -> tuple[str, bool]:
-        """Run `argv` under CPU, file-size and optional memory limits.
+                     timeout: int, memory_mb: int | None,
+                     file_mb: int = 64) -> tuple[str, bool]:
+        """Run `argv` in the sandbox `cwd` under CPU, file-size and
+        optional memory limits, with that sandbox as its HOME and
+        temporary directory: its caches and scratch files stay there.
 
         The command gets its own process group, killed entirely on timeout,
         so a program that forks cannot outlive it.
@@ -1245,7 +1307,7 @@ class MCPServerWorkspace:
             The folded output, and whether the command exited with 0.
         """
         limits = (f"ulimit -t {timeout + 1}; "
-                  f"ulimit -f {RUN_FILE_MB * 2048}; ulimit -c 0; ")
+                  f"ulimit -f {file_mb * 2048}; ulimit -c 0; ")
         if memory_mb is not None:
             limits += f"ulimit -v {memory_mb * 1024} 2>/dev/null; "
         wrapped = ["sh", "-c", limits + 'exec "$@"', "sh", *argv]
@@ -1254,6 +1316,7 @@ class MCPServerWorkspace:
                 wrapped, cwd=cwd, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True,
+                env=space_env(cwd),
             )
         except OSError as e:
             return f"Error: {e}", False
