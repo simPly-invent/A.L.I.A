@@ -53,7 +53,12 @@ from schemas.tools.tools_agent import (
 )
 from schemas.llm_result import LLMResult
 
-from .agent_loop import AgentLoop, compact_manual, truncate_history
+from .agent_loop import (
+    AgentLoop,
+    compact_manual,
+    format_observation,
+    truncate_history,
+)
 from .command_allowlist import (
     ALWAYS_REPLIES,
     COMMAND_SEPARATOR,
@@ -63,7 +68,7 @@ from .command_allowlist import (
 )
 from .display_func import show_check, show_step, show_verify
 from .journal import Journal
-from .turn_check import TurnCheck, asks_review, failing_tests
+from .turn_check import TurnCheck, asks_read_only, failing_tests
 
 MAX_ACTION_CHARS = 60
 # Header of the tool outputs sent to the model.
@@ -92,9 +97,28 @@ DEMO_MESSAGE = (
 EXPLANATION_MIN_CHARS = 200
 FENCED_BLOCK = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.DOTALL)
 REVIEW_ONLY_MESSAGE = (
-    "Observation: not run. The user asked for your judgment, not for a "
-    "change: do not write, edit or delete any file in this turn. Answer "
-    "with what you found, and offer the fix in the Next: line.")
+    "Observation: not run. The user asked you to check, search or explain, "
+    "not to change anything: in this turn, only read (read_file, "
+    "list_files, search_code, web_search, fetch_url, ...). Never write, "
+    "edit or delete a file, nor run a command, code or an install. Answer "
+    "with what you found, and offer the next action in the Next: line.")
+# Tools a read-only turn calls directly, without the sandbox process.
+READ_TOOLS = frozenset({
+    "read_file", "list_files", "search_code", "get_diff", "session_diff",
+    "diagnostics", "web_search", "fetch_url", "read_image", "history",
+    "history_read"})
+DIRECT_ONLY_MESSAGE = (
+    "Not run. This turn only reads, and its steps run without the "
+    "sandbox: a step may only call reading tools with literal arguments, "
+    "one per line, e.g.\n"
+    "print(read_file(\"main.py\"))\n"
+    "page = fetch_url(\"https://...\")\n"
+    "print(page)\n"
+    "No other code (loops, f-strings, computations). Explanations and "
+    "example code go in your Answer.")
+REVIEW_STALL_MESSAGE = (
+    "\n[You ran {steps} reading steps in a row. Stop exploring: answer the "
+    "user now with what you found.]")
 WRITE_TOOLS = ("write_file(", "edit_file(", "delete_file(")
 # Any mention, so that an alias (`f = install_package`) is caught too.
 INSTALL_TOOL = re.compile(r"\binstall_package\b")
@@ -379,6 +403,8 @@ class ChatSession(AgentLoop):
         self.journal: Journal | None = None
         # The message being answered was spoken (/talk): oral answer.
         self.spoken = False
+        # The turn only reads: its steps run without the sandbox.
+        self.read_only = False
         # The user's likely next request, from the last answer's Next: line.
         self.suggestion = ""
         self.preferred_model = conf.model_name
@@ -458,6 +484,15 @@ class ChatSession(AgentLoop):
             return plain_text(text)
         return None
 
+    def read_directly(self, code: str) -> tuple[str, str, str | None]:
+        """A read-only step: its reading-tool calls made by alia itself,
+        without the sandbox process; not run when it holds other code."""
+        read = getattr(self.conf.sandbox, "read_directly", None)
+        result = read(code, READ_TOOLS) if read is not None else None
+        if result is None:
+            return code, DIRECT_ONLY_MESSAGE, None
+        return code, format_observation(result), None
+
     def execute(self, text: str) -> tuple[str, str, str | None]:
         """Run the step, after the user's approval in confirm mode.
 
@@ -467,6 +502,8 @@ class ChatSession(AgentLoop):
         extracted = extract_code(text)
         if extracted is None:
             return super().execute(text)
+        if self.read_only:
+            return self.read_directly(extracted.code)
         installs = INSTALL_TOOL.search(extracted.code) is not None
         commands = (self.confirm_commands
                     and self.needs_command_approval(extracted.code))
@@ -593,8 +630,10 @@ class ChatSession(AgentLoop):
         verify_rounds = 0
         repeats: dict[str, int] = {}
         broken: dict[str, int] = {}
-        # "Vérifie ce fichier": a judgment, its steps may only read.
-        review_only = self.turn_check is not None and asks_review(text)
+        # "Vérifie ce fichier", "cherche", "explique": steps may only
+        # read, and run without the sandbox (execute).
+        review_only = self.turn_check is not None and asks_read_only(text)
+        self.read_only = review_only
         refused_writes = 0
         try:
             limit = self.conf.max_iterations
@@ -622,13 +661,12 @@ class ChatSession(AgentLoop):
                 if answer is None and review_only:
                     extracted = extract_code(result.text)
                     code = extracted.code if extracted is not None else ""
-                    if changes_files(code, tool_calls(code,
-                                                      self.tool_names)):
+                    if acts(code, tool_calls(code, self.tool_names)):
                         refused_writes += 1
                         if refused_writes > 2:
                             answer = ("[turn stopped: the agent kept trying "
-                                      "to change files when only a "
-                                      "judgment was asked]")
+                                      "to change files or run something "
+                                      "when it was asked to read only]")
                             break
                         show_step(step, code, REVIEW_ONLY_MESSAGE)
                         messages += [
@@ -684,9 +722,13 @@ class ChatSession(AgentLoop):
                         steps_idle = stall_warnings * CHAT_STALL_STEPS
                         if stall_warnings > 2:
                             answer = (f"[turn stopped: {steps_idle} steps "
-                                      "without changing any file]")
+                                      + ("without an answer]" if review_only
+                                         else "without changing any file]"))
                             break
-                        message = (STALL_MESSAGE if stall_warnings == 1
+                        # Reading is the whole job of a check: no "write
+                        # the next file now".
+                        message = (REVIEW_STALL_MESSAGE if review_only
+                                   else STALL_MESSAGE if stall_warnings == 1
                                    else STALL_ANSWER_MESSAGE)
                         observation += message.format(steps=steps_idle)
                 if answer is not None and self.turn_check is not None:
@@ -771,6 +813,7 @@ class ChatSession(AgentLoop):
         except KeyboardInterrupt:
             answer = "[turn interrupted]"
         finally:
+            self.read_only = False
             self.session_in += used_in
             self.session_out += used_out
         if wrote:

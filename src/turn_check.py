@@ -35,13 +35,26 @@ REVIEW_RE = re.compile(
     r"\b(?:check\w*|v[ée]rifi\w*|regard\w*|reli[st]\w*|relire|jug\w*"
     r"|avis|analys\w*|[ée]valu\w*|inspect\w*|review\w*|qu'en penses"
     r"|what do you think|look at)\b", re.I)
+# A search, on the web or in the project: also a request to read only.
+SEARCH_RE = re.compile(
+    r"\b(?:cherch\w*|recherch\w*|trouv\w*|renseign\w*|internet|web"
+    r"|google\w*|search\w*|look\s+up|find)\b", re.I)
+# A question to explain or document something: read only too.
+EXPLAIN_RE = re.compile(
+    r"\b(?:expliqu\w*|c'est quoi|qu'est[- ]ce|comment (?:ça |ca )?"
+    r"(?:fonctionne|marche)|pourquoi|d[ée]fini\w*|docs?|documentation"
+    r"|explain\w*|what (?:is|are|does)|how (?:does|do|to|can)|why)\b"
+    # A "how" question: "comment ajouter un test ?"
+    r"|\bcomment\b[^.!?\n]*\?", re.I)
 # Other verbs that ask for work on the project: with them, a request that
 # also says "regarde" or "check" is not a judgment only.
 WORK_RE = re.compile(
-    r"\b(?:fai[st]|faire|cod(?:er|ez|e[- ](?:moi|la|le|les|un|une))"
+    r"\b(?:(?:fais|faites|faire)(?![- ](?:moi\s+)?(?:une|des)\s+recherch)"
+    r"|cod(?:er|ez|e[- ](?:moi|la|le|les|un|une))"
     r"|g[ée]n[èée]r\w*|construi\w*|termin\w*"
     r"|compl[eè]t\w*|d[ée]velopp\w*|optimis\w*|nettoi\w*|nettoy\w*"
-    r"|refai\w*|build|make|finish|generate|optimi[sz]e|clean)\b", re.I)
+    r"|refai\w*|document(?:e|er|ez)|build|make|finish|generate"
+    r"|optimi[sz]e|clean)\b", re.I)
 FIX_RE = re.compile(r"\b(?:corrig\w*|r[ée]par\w*|fix\w*)\b", re.I)
 TESTS_ASKED_RE = re.compile(
     r"\b(?:[ée]cri[st]\w*|ajout\w*|write|add)\b.{0,40}\btest", re.I)
@@ -87,10 +100,13 @@ def asks_change(request: str) -> bool:
                for match in ACTION_RE.finditer(request))
 
 
-def asks_review(request: str) -> bool:
+def asks_read_only(request: str) -> bool:
     """True when the request asks for a judgment ("vérifie ce fichier",
-    "qu'en penses-tu ?") and for no change: the turn must not write."""
-    return (REVIEW_RE.search(request) is not None
+    "qu'en penses-tu ?"), a search ("cherche sur internet") or an
+    explanation ("explique", "c'est quoi", "la doc de"), and for no
+    change: the turn may only read, without the sandbox."""
+    return (any(pattern.search(request) is not None
+                for pattern in (REVIEW_RE, SEARCH_RE, EXPLAIN_RE))
             and WORK_RE.search(request) is None
             and not asks_change(request))
 

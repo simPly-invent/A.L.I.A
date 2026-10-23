@@ -126,6 +126,15 @@ system prompt = persona + mode prompt + tools' manual + guard
    command (`demo_code`) is sent back once, unrun: example code belongs in
    the answer. Sent again unchanged, it runs: a real computation is still
    possible.
+   **Read-only turns.** A request that only asks to check, judge, search or
+   explain (`asks_read_only`: "vérifie ce fichier", "qu'en penses-tu ?",
+   "cherche sur internet", "explique", "c'est quoi", "comment ... ?", with
+   no change or work verb such as "corrige", "fais", "ajoute", "documente")
+   may only read, without the sandbox (5.): a step that would write, edit
+   or delete a file, or run a command, code or an install (`acts`), is sent
+   back unrun, and the turn stops at the third. Its stall warning says to answer with what
+   was found, never to "write the next file now", and the end-of-turn check
+   that asks to fix what is missing is not sent.
 4. **Extraction.** `extract_code` accepts a Python block and several other
    tool-call formats (XML, Hermes JSON, ReAct), converted into Python calls;
    every liberty taken is reported back to the model.
@@ -214,6 +223,14 @@ short:
   packages, compiles and runs programs, runs shell commands, reports
   diagnostics, reads the saved conversations, and reads images. Calls cross from the sandbox to the parent process through a
   queue and a bridge thread.
+- **No sandbox for a read-only turn.** A turn that only checks, searches
+  or explains (`asks_read_only`, 3.2) runs no code: `Sandbox.read_directly`
+  (`src/sandbox/direct.py`) accepts a step only made of reading-tool calls
+  with literal arguments (`print(read_file("main.py"))`, `page =
+  fetch_url(...)`, `print(page)`), checks it whole, and makes the calls on
+  the MCP server itself, with no worker process. Any other step (a loop,
+  an f-string, a computation) is sent back unrun. The reading tools are
+  `READ_TOOLS` in `chat_session.py`.
 
 ### Reading images
 
