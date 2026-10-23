@@ -43,13 +43,6 @@ BUILT_IN_MIC = re.compile(r"macbook|imac|built-in|intégré|internal",
                           re.IGNORECASE)
 MIC_READY_SECONDS = 4.0
 MIC_LOST_SECONDS = 1.5
-# Interrupting alia while he speaks (barge_in): speech louder than
-# usual by BARGE_RATIO for BARGE_BLOCKS (~0.25 s). Only with headphones:
-# through speakers the microphone would hear alia and cut him off.
-BARGE_BLOCKS = 8
-BARGE_RATIO = 2.0
-SPEAKERS = re.compile(r"haut-parleur|speaker|macbook|imac|built-in|intégré"
-                      r"|hdmi|display|écran|moniteur", re.IGNORECASE)
 SAMPLE_RATE = 16000
 BLOCK_SECONDS = 0.03
 # Speech: louder than MIN_LEVEL and NOISE_RATIO times the noise floor.
@@ -124,13 +117,6 @@ def microphones(skip: set[str]) -> list[tuple[int, str]]:
         item[1] != default))
 
 
-def headphones() -> bool:
-    """Whether the sound plays in headphones rather than speakers."""
-    import sounddevice
-    name = sounddevice.query_devices(kind="output")["name"]
-    return SPEAKERS.search(name) is None
-
-
 @cache
 def whisper_model() -> Any:
     """Loaded once and warmed up, a few seconds (downloaded the first
@@ -194,9 +180,6 @@ class Listener:
     def __init__(self, on_text: Callable[[str, bool], None]) -> None:
         self.on_text = on_text
         self.paused = False
-        # Set while alia speaks: speech then calls on_barge, to cut him.
-        self.barge_in = False
-        self.on_barge: Callable[[], None] | None = None
         self.state = "loading"
         self.level = 0.0
         self.error = ""
@@ -332,11 +315,10 @@ class Listener:
                 self.state = "listening"
             level = float(np.sqrt(np.mean(data ** 2)))
             self.level = level
-            barge = self.barge_in and not piece
             threshold = max(MIN_LEVEL, noise * NOISE_RATIO)
-            speech = level > threshold * (BARGE_RATIO if barge else 1)
+            speech = level > threshold
             if not piece:
-                if not speech and not barge:
+                if not speech:
                     noise = 0.95 * noise + 0.05 * level
                     quiet = (quiet + [data])[-int(NOISE_SECONDS / block):]
                 preroll = (preroll + [data])[-int(PREROLL_SECONDS / block):]
@@ -344,17 +326,14 @@ class Listener:
                 waited = 0 if speech else waited + 1
                 pieces, text = self.heard
                 behind = pieces != self.pieces
-                self.state = ("interruptible" if barge else
-                              "transcribing" if behind else "listening")
+                self.state = "transcribing" if behind else "listening"
                 if (self.pieces and not behind
                         and waited * block >= SEND_SILENCE_SECONDS):
                     if text:
                         self.on_text(text, True)
                     message = []
                     self.new_message()
-                if loud >= (BARGE_BLOCKS if barge else START_BLOCKS):
-                    if barge and self.on_barge is not None:
-                        self.on_barge()
+                if loud >= START_BLOCKS:
                     piece, preroll, silent = preroll, [], 0
                     self.state = "hearing"
                 continue

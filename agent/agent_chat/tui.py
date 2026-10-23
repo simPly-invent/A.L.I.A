@@ -140,7 +140,6 @@ TALK_STATES = {
     "hearing": ("je t'entends", WARNING),
     "transcribing": ("transcription", PRIMARY),
     "paused": ("alia répond", MUTED),
-    "interruptible": ("alia parle, parle pour l'interrompre", ACCENT),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
@@ -715,9 +714,6 @@ class AliaApp(App[None]):
         # A spoken answer being written as it is read (tick_reveal).
         self.turn_spoken = False
         self.reveal = new_reveal()
-        # Interrupting by speaking: allowed with headphones, and used.
-        self.can_barge = False
-        self.barged = False
         self.main_thread = threading.get_ident()
         # Mentor panel: set to stop its thread; watch_turn_done asks it for
         # the summary of the agent's turn that just ended.
@@ -921,9 +917,8 @@ class AliaApp(App[None]):
         talk = self.talk
         if talk is not None:
             speaking = speech.speaking()
-            talk.barge_in = speaking and self.can_barge
-            talk.paused = (progress is not None or (speaking or self.busy)
-                           and not talk.barge_in)
+            # Muted while alia speaks: she is never cut off.
+            talk.paused = progress is not None or speaking or self.busy
             if talk.state == "error":
                 self.notify(f"micro : {talk.error}", severity="error")
                 self.set_talk(False)
@@ -979,8 +974,6 @@ class AliaApp(App[None]):
             self.talk = listen.Listener(
                 lambda text, finished: self.call_from_thread(
                     self.heard, text, finished))
-            self.talk.on_barge = lambda: self.call_from_thread(self.barge)
-            self.can_barge = listen.headphones()
             self.talk.start()
             if self.session.voice:
                 speech.speak(TALK_GREETING)
@@ -988,17 +981,6 @@ class AliaApp(App[None]):
             self.talk.stop()
             self.talk = None
         self.refresh_overlay()
-
-    def barge(self) -> None:
-        """The user speaks over alia: he stops reading and, if he was
-        still writing, his turn ends; what he said stays shown."""
-        if not speech.speaking():
-            return
-        speech.stop()
-        if self.busy and self.turn_thread is not None:
-            self.barged = True
-            interrupt_thread(self.turn_thread)
-        self.end_reveal(cut=True)
 
     def heard(self, text: str, finished: bool) -> None:
         """The message said so far in /talk, transcribed again after each
@@ -1304,11 +1286,6 @@ class AliaApp(App[None]):
         self.watch_turn_done = True
         elapsed = time.monotonic() - self.turn_started
         failed = answer.startswith(ERROR_PREFIXES)
-        if self.barged:  # cut off by the user, already shown
-            self.barged = False
-            self.voice.done(answer, failed=True)
-            self.refresh_status()
-            return
         name, color = self.turn_agent
         meta = Text()
         meta.append("◈ ", style=color)
@@ -1370,19 +1347,14 @@ class AliaApp(App[None]):
             widget.update(written)
             self.messages.scroll_end(animate=False)
 
-    def end_reveal(self, cut: bool = False) -> None:
-        """The answer in full, formatted, in place of its spoken writing;
-        `cut` when the user interrupted: as far as it was written."""
+    def end_reveal(self) -> None:
+        """The answer in full, formatted, in place of its spoken writing."""
         reveal = self.reveal
         answer, meta = reveal["answer"], reveal["meta"]
-        if cut and answer is None and self.voice.stream is not None:
-            answer = self.voice.stream.raw[:reveal["shown"]].rstrip() + " …"
         if reveal["widget"] is not None:
             reveal["widget"].remove()
         if answer is not None:
             self.add(Markdown(answer, classes="assistant"))
-        if cut:
-            meta = Text("◦ interrompu", style=MUTED)
         if meta is not None:
             self.add(Static(meta, classes="meta"))
         self.reveal = new_reveal()
