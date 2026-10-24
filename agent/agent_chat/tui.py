@@ -47,7 +47,7 @@ from schemas.tools.limits import (
     WATCH_QUIET_SECONDS,
     WATCH_RETRY_SECONDS,
 )
-from src import journal, listen, speech
+from src import journal, latency, listen, speech
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, set_listener
@@ -100,10 +100,12 @@ COMMANDS = [
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
     ("/bench", "rate limits par modele et modeles encore valides"),
+    ("/latence", "temps de reponse des derniers tours, etape par etape"),
     ("/help", "liste des commandes"),
     ("/exit", "quitter"),
 ]
-ALIASES = {"/clear": "/new", "/quit": "/exit", "/model": "/models"}
+ALIASES = {"/clear": "/new", "/quit": "/exit", "/model": "/models",
+           "/latency": "/latence"}
 
 PLACEHOLDERS = [
     'Ask anything... "Ajoute des tests pour le parser"',
@@ -153,6 +155,9 @@ TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
 # Spoken when /talk ends on a farewell ("Au revoir Alia").
 TALK_FAREWELL = "Au revoir, monsieur."
 TALK_FULL_LEVEL = 0.15
+# A spoken message still unanswered aloud after this long gets a short
+# acknowledgment ("Je regarde."): alia heard.
+ACK_DELAY_SECONDS = 1.2
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
@@ -235,7 +240,7 @@ def voice_name(enabled: bool) -> str:
     engine = speech.tts_command() if enabled else None
     if engine is None:
         return "off"
-    return {"xtts": speech.XTTS_VOICE, "piper": "Pierre"}.get(engine, engine)
+    return {"xtts": speech.xtts_voice(), "piper": "Pierre"}.get(engine, engine)
 
 
 def project_location(root: Path) -> str:
@@ -724,8 +729,7 @@ class AliaApp(App[None]):
         self.watch_down: dict[str, float] = {}
         session.approve = self.approve_step
         self.voice = speech.AnswerVoice(lambda: session.voice)
-        # The answer is read once written in full, not as it streams:
-        # fed sentence by sentence, XTTS lost its diction.
+        session.on_answer = self.voice.heard
 
     def compose(self) -> ComposeResult:
         key, rest = random.choice(TIPS)
@@ -1115,6 +1119,8 @@ class AliaApp(App[None]):
                             else "aucune cle\n", style=MUTED)
             text.rstrip()
             self.system(text)
+        elif name == "/latence":
+            self.system(Text(latency.report(), style=MUTED))
         elif name == "/bench":
             self.system(Text(session.bench(), style=MUTED))
         elif name == "/tokens":
@@ -1258,15 +1264,28 @@ class AliaApp(App[None]):
         self.end_reveal()
         self.turn_spoken = spoken
         self.voice.on_progress = self.progress if spoken else None
+        talk = self.talk
+        latency.begin(spoken, talk.ended_at if spoken and talk else None)
+        latency.mark("sent")
         self.open_session()
         self.set_title(text)
         self.turn_agent = AGENTS[self.session.use_tools]
         self.add(user_line(text, self.turn_agent[1]))
         self.busy = True
-        self.turn_started = time.monotonic()
+        self.turn_started = started = time.monotonic()
         self.word_offset = random.randrange(len(THINKING_WORDS))
         self.refresh_status()
+        if spoken and self.session.voice:
+            self.set_timer(ACK_DELAY_SECONDS,
+                           lambda: self.acknowledge(started))
         self.run_turn(text)
+
+    def acknowledge(self, started: float) -> None:
+        """Say that the message was heard, when the turn begun at
+        `started` is still running and nothing is said yet."""
+        if (self.busy and self.turn_started == started
+                and not speech.speaking()):
+            speech.acknowledge()
 
     @work(thread=True, exclusive=True, group="turn")
     def run_turn(self, text: str) -> None:
@@ -1282,6 +1301,7 @@ class AliaApp(App[None]):
         self.call_from_thread(self.finish_turn, answer)
 
     def finish_turn(self, answer: str) -> None:
+        latency.mark("done")
         self.busy = False
         self.watch_turn_done = True
         elapsed = time.monotonic() - self.turn_started

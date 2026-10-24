@@ -202,6 +202,9 @@ never handed over. In `/chat` mode the whole reply is the answer.
   `"stream": true` and hands each piece of text to `on_delta`, after `None`
   at the start of each attempt. Some providers report no token usage in
   streams: it is then estimated from the characters.
+- **`/latence`** shows, for the last turns, the seconds from the end of
+  the speech (or the send) to the model's first word, the
+  acknowledgment, the voice's first sound and the end of the turn.
 - **`/bench`, `/keys`, `/tokens`** show the 429s per model, the key rotation
   and the tokens used.
 
@@ -406,26 +409,42 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
 - **Text.** `SpeechStream` queues each complete line, and inside the line
   being written each finished sentence, so the first sentence is read before
   the answer is complete.
-- **Pieces.** `produce` cuts the text at pause marks for Piper. XTTS waits
-  for the whole answer, then gets its sentences grouped into pieces of at
-  most `XTTS_PIECE_CHARS` (250; its limit in French is 273), the first ones
-  shorter and growing (`XTTS_FIRST_PIECES`: 100, 130, 170, 220) for the
-  voice to start sooner; a sentence is never cut, and a last piece under
-  `XTTS_MIN_CHARS` goes with the one before (XTTS hums on very short
-  inputs).
+- **Pieces.** `produce` cuts the text at pause marks for Piper. XTTS gets
+  its sentences grouped into pieces of at most `XTTS_PIECE_CHARS` (250; its
+  limit in French is 273), the first ones shorter and growing
+  (`XTTS_FIRST_PIECES`: 100, 130, 170, 220) for the voice to start sooner;
+  a sentence is cut only past 273 characters, and a last piece under `XTTS_MIN_CHARS` goes
+  with the one before (XTTS hums on very short inputs). While the model
+  writes, XTTS starts as soon as the whole sentences written fill the
+  first piece, and takes the next ones as they fill the next piece
+  (`ready_part`): each call still gets several whole sentences, never one
+  alone, which broke its diction.
 - **Synthesis.** Piper yields whole sentences (trimmed of their silences).
   XTTS synthesizes each piece in one `inference` call, never streamed in
   chunks of tokens: their joins broke its diction. Each piece's audio is
   capped by its text length, cutting a hum, scaled down when it peaks
   above `XTTS_PEAK` instead of clipping (clipping crackles), and faded in
-  and out over `FADE_SECONDS` so that a cut never clicks.
+  and out over `FADE_SECONDS` so that a cut never clicks. Its pauses are
+  tightened (`tightened`): XTTS is silent for 0.8 to 1.4 s after a period
+  and crackles softly at sentence ends, so a pause (averaged level under
+  `SILENCE_LEVEL`) longer than `XTTS_GATE_SECONDS` (0.08 s) becomes true
+  silence, cut to `XTTS_MAX_PAUSE_SECONDS` (0.35 s). A sentence too long
+  for XTTS (over `XTTS_MAX_CHARS`, 273) is cut at its commas before
+  (`cut_long`): past it XTTS would cut it with spaCy, not installed.
 - **No gaps.** XTTS synthesizes about as fast as it speaks, sometimes
   slower: played as soon as ready, the pieces would come with a silence
   between them. `in_time` holds the audio until, at the speed measured on
   the pieces already done (`XTTS_SMOOTH_MARGIN` added), the next piece is
   ready before it is needed and the rest before the voice gets there. A
   short answer plays at once; a long one on a slow machine waits longer,
-  then plays without a gap.
+  then plays without a gap. A streamed answer is not held: its first
+  piece plays as soon as it is ready, so a short gap may follow it when
+  XTTS is slower than the voice.
+- **Acknowledgment.** A spoken message still silent after
+  `ACK_DELAY_SECONDS` (1.2 s, in the TUI) gets a short phrase
+  (`ACK_PHRASES`: "Je regarde.", "Un instant."...), synthesized once per
+  voice after the warm-up into `ACK_DIR` (`~/.cache/alia/ack`). The
+  answer's reading waits for its end.
 - **Check.** XTTS sometimes invents syllables or hums after the text.
   Whisper (the model of `/talk`, on the CPU) transcribes the last
   `CHECK_WINDOW_SECONDS` (6 s) of each piece with word timestamps,
@@ -475,7 +494,9 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    `NOISE_RATIO` times the background noise, measured while nobody speaks.
    Speech starts after `START_BLOCKS`, with `PREROLL_SECONDS` kept before
    it; a piece ends after `END_SILENCE_SECONDS` (0.4 s) of silence.
-3. **Transcription.** After each piece, the whole message said so far is
+3. **Transcription.** On Apple Silicon, Whisper runs on the GPU
+   (`mlx-whisper`, about twice as fast as `faster-whisper` on the CPU);
+   `ALIA_STT=faster` keeps the CPU one. After each piece, the whole message said so far is
    handed to a separate thread, which transcribes its latest version only.
    The audio loop never waits for Whisper. Transcribing the whole message,
    not each piece alone, keeps short words in context.
@@ -484,8 +505,10 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    on silence ("Sous-titres réalisés par…") and segments it rates unlikely
    are dropped.
 5. **Sending.** The message is sent after `SEND_SILENCE_SECONDS` (1 s) of
-   silence, as soon as its transcription covers the last piece: about 1.3 s
-   after the end of a sentence. A trailing "point" or "point final", when
+   silence, or `QUICK_SEND_SILENCE_SECONDS` (0.6 s) when the text heard
+   ends a sentence (".", "?", "!") without a word announcing more ("et",
+   "parce que", "euh"), as soon as its transcription covers the last
+   piece. A trailing "point" or "point final", when
    Whisper hears it, is removed. (A spoken "point" cannot be the only
    signal: alone, Whisper hears it as punctuation or another word.)
 6. **Muting.** The microphone is closed while alia thinks, speaks or its
@@ -543,6 +566,10 @@ once when listening starts.
 | `ALIA_VOICE` | system voice for `say` / `espeak` |
 | `ALIA_PIPER_DIR` | where Piper voices are stored |
 | `ALIA_MIC` | microphone for `/talk`, by (part of its) name |
+| `ALIA_VOICE_DIR` | folder of .wav files (clean French speech, 20 to 90 s) whose voice XTTS clones instead of `XTTS_VOICE` (`~/.local/share/alia/voice`) |
+| `ALIA_STT=faster` | transcribe `/talk` with faster-whisper on the CPU, not mlx-whisper |
+| `ALIA_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); `openai/gpt-oss-20b` by default, empty for none |
+| `ALIA_LATENCY_LOG` | where `/latence` keeps each turn's timings (`~/.local/share/alia/latency.jsonl`) |
 | `ALIA_HISTORY_DIR` | where the conversations are saved |
 
 ### Make targets

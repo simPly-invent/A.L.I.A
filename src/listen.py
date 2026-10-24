@@ -4,15 +4,19 @@ The audio is cut at each silence, and at each one the whole message said
 so far is transcribed again locally by Whisper (faster-whisper): alone, a
 short word like "point" is misheard ("Au revoir", "Pour"), at the end of
 its sentence it is not. The TUI shows the text, and the message is sent
-when the speaker stays silent for SEND_SILENCE_SECONDS: a spoken "point"
-cannot be the signal, Whisper hears it as punctuation or as another word.
-Then clear() starts the next message. While
+when the speaker stays silent for SEND_SILENCE_SECONDS, or only
+QUICK_SEND_SILENCE_SECONDS when the text heard ends a sentence: a spoken
+"point" cannot be the signal, Whisper hears it as punctuation or as
+another word. Then clear() starts the next message. On Apple Silicon,
+Whisper runs on the GPU (mlx-whisper), several times faster than on the
+CPU; ALIA_STT=faster keeps faster-whisper. While
 paused (alia thinking or speaking) the microphone is ignored, so that
 alia never hears itself. Each piece is cleaned of the background noise
 (fan, keyboard, room) before Whisper hears it, keeping the voice.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import queue
 import re
@@ -27,6 +31,8 @@ import numpy as np
 
 # Whisper model: change it, then run `make voice`.
 STT_MODEL = "small"
+STT_ENV = "ALIA_STT"
+MLX_REPO = f"mlx-community/whisper-{STT_MODEL}-mlx"
 LANGUAGE = "fr"
 # Vocabulary hint for Whisper.
 PROMPT = ("Conversation avec Alia, assistante de programmation : Python, "
@@ -55,8 +61,16 @@ MIN_SPEECH_SECONDS = 0.2
 MAX_PIECE_SECONDS = 20
 # Silence between two pieces of a message.
 GAP_SECONDS = 0.3
-# Silence that ends and sends the message.
+# Silence that ends and sends the message; shorter after a finished
+# sentence ("?", "!", ".") that does not end on a word announcing more
+# ("et", "parce que", "euh").
 SEND_SILENCE_SECONDS = 1.0
+QUICK_SEND_SILENCE_SECONDS = 0.6
+SENTENCE_DONE = re.compile(r"[.?!…]\s*$")
+TRAILING_OFF = re.compile(
+    r"(?:\.\.\.|…|\b(?:et|ou|mais|donc|alors|puis|parce que|car|que|qui"
+    r"|de|du|des|le|la|les|un|une|avec|pour|sur|dans|euh+|heu+|hm+|genre"
+    r"|enfin|bref|and|or|but|so|the|a|to))\W*$", re.IGNORECASE)
 BEAM_SIZE = 1
 # Whisper hallucinations on silence, dropped.
 MAX_NO_SPEECH = 0.6
@@ -118,6 +132,15 @@ def microphones(skip: set[str]) -> list[tuple[int, str]]:
 
 
 @cache
+def use_mlx() -> bool:
+    """Whether the listening runs on mlx-whisper (Apple Silicon)."""
+    wanted = os.environ.get(STT_ENV, "")
+    if wanted:
+        return wanted == "mlx"
+    return importlib.util.find_spec("mlx_whisper") is not None
+
+
+@cache
 def whisper_model() -> Any:
     """Loaded once and warmed up, a few seconds (downloaded the first
     time)."""
@@ -132,9 +155,27 @@ def whisper_model() -> Any:
     return model
 
 
+@cache
+def warm_listening() -> None:
+    """The model that transcribes the microphone, loaded and warmed up
+    (downloaded the first time)."""
+    if not use_mlx():
+        whisper_model()
+        return
+    from .speech import safe_progress_bars
+    safe_progress_bars()
+    import mlx_whisper
+    import noisereduce  # noqa: F401
+    mlx_whisper.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
+                           path_or_hf_repo=MLX_REPO, language=LANGUAGE,
+                           temperature=0.0)
+
+
 def download_model() -> None:
-    """`make voice`: the transcription model."""
+    """`make voice`: the transcription models (the faster-whisper one
+    also checks what XTTS said)."""
     whisper_model()
+    warm_listening()
     print(f"ecoute Whisper {STT_MODEL} : prete")
 
 
@@ -158,21 +199,40 @@ def denoised(audio: Any, noise: Any) -> Any:
 
 
 def transcribe(audio: Any) -> str:
-    segments, _ = whisper_model().transcribe(
-        audio, language=LANGUAGE, beam_size=BEAM_SIZE, initial_prompt=PROMPT,
-        condition_on_previous_text=False, vad_filter=False)
-    kept = [segment.text.strip() for segment in segments
-            if segment.no_speech_prob < MAX_NO_SPEECH
-            and segment.avg_logprob > MIN_LOGPROB
-            and not HALLUCINATIONS.search(segment.text)]
+    if use_mlx():
+        import mlx_whisper
+        result = mlx_whisper.transcribe(
+            audio, path_or_hf_repo=MLX_REPO, language=LANGUAGE,
+            temperature=0.0, initial_prompt=PROMPT,
+            condition_on_previous_text=False)
+        found = [(segment["text"], segment["no_speech_prob"],
+                  segment["avg_logprob"]) for segment in result["segments"]]
+    else:
+        segments, _ = whisper_model().transcribe(
+            audio, language=LANGUAGE, beam_size=BEAM_SIZE,
+            initial_prompt=PROMPT, condition_on_previous_text=False,
+            vad_filter=False)
+        found = [(segment.text, segment.no_speech_prob, segment.avg_logprob)
+                 for segment in segments]
+    kept = [text.strip() for text, no_speech, logprob in found
+            if no_speech < MAX_NO_SPEECH and logprob > MIN_LOGPROB
+            and not HALLUCINATIONS.search(text)]
     return " ".join(text for text in kept if text)
+
+
+def send_silence(text: str) -> float:
+    """The silence after which `text` is sent: shorter when it ends a
+    sentence."""
+    if SENTENCE_DONE.search(text) and not TRAILING_OFF.search(text):
+        return QUICK_SEND_SILENCE_SECONDS
+    return SEND_SILENCE_SECONDS
 
 
 class Listener:
     """Microphone to text. One thread cuts the audio into pieces of
     speech, never waiting; another transcribes the message they make, its
     latest version only. `on_text` gets that text after each piece, and
-    whether the message is finished: silent for SEND_SILENCE_SECONDS and
+    whether the message is finished: silent for send_silence() and
     transcribed up to its last piece. `state` is "loading", "listening",
     "hearing", "transcribing", "paused" or "error" (then `error` says
     why), `level` the loudness."""
@@ -194,6 +254,8 @@ class Listener:
         self.message_id = 0
         self.pieces = 0
         self.heard: tuple[int, str] = (0, "")
+        # When the message sent last stopped being said (time.monotonic()).
+        self.ended_at = 0.0
 
     def clear(self) -> None:
         """Forget the message heard so far: it was sent."""
@@ -207,7 +269,7 @@ class Listener:
 
     def run(self) -> None:
         try:
-            whisper_model()
+            warm_listening()
             threading.Thread(target=self.transcribing, daemon=True).start()
             while not self.stopping.is_set():
                 if self.paused:  # the microphone stays closed
@@ -328,8 +390,9 @@ class Listener:
                 behind = pieces != self.pieces
                 self.state = "transcribing" if behind else "listening"
                 if (self.pieces and not behind
-                        and waited * block >= SEND_SILENCE_SECONDS):
+                        and waited * block >= send_silence(text)):
                     if text:
+                        self.ended_at = time.monotonic() - waited * block
                         self.on_text(text, True)
                     message = []
                     self.new_message()

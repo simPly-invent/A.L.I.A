@@ -70,6 +70,17 @@ REFERENCE_RE = re.compile(
     r"\b(?:impl[ée]ment\w*|implement\w*|selon|d'apr[èe]s|suivant|following"
     r"|according to|lis|read)\s+(?:le |la |l'|the )?[`'\"]?"
     r"([\w./-]+\.(?:md|pdf|txt|rst))", re.I)
+# The project's own things: a file or a path, "ce ..." or "mon ...",
+# its tests and errors, a function named ("la fonction parse").
+PROJECT_RE = re.compile(
+    r"\b[\w-]+\.[a-z]{1,5}\b|\w/\w"
+    r"|(?<![-'])\b(?:ce|cet|cette|ces|mon|ma|mes|notre|nos|this|my|our)"
+    r"\s+(?!qu)\w"
+    r"|\b(?:projet|fichiers?|dossiers?|repo\w*|d[ée]p[ôo]t|tests?|erreurs?"
+    r"|bugs?|exceptions?|crash\w*|[ée]chou\w*|plant\w*|traceback|project"
+    r"|files?|folders?|errors?|fail\w*)\b"
+    r"|\b(?:le|la|les|the)\s+(?:fonction|function|module|classe|class"
+    r"|variable|m[ée]thode|method)\s+\w", re.I)
 DIFF_BLOCK_RE = re.compile(r"```diff\n(.*?)```", re.S)
 CODE_BLOCK_RE = re.compile(r"```.*?```", re.S)
 CODE_SUFFIXES = frozenset({
@@ -109,6 +120,17 @@ def asks_read_only(request: str) -> bool:
                 for pattern in (REVIEW_RE, SEARCH_RE, EXPLAIN_RE))
             and WORK_RE.search(request) is None
             and not asks_change(request))
+
+
+def asks_general_question(request: str) -> bool:
+    """True when the request only asks to explain something general
+    ("c'est quoi un tuple ?"): no judgment, no search, and no file,
+    folder or "ce code" of the project named."""
+    return (EXPLAIN_RE.search(request) is not None
+            and REVIEW_RE.search(request) is None
+            and SEARCH_RE.search(request) is None
+            and PROJECT_RE.search(request) is None
+            and asks_read_only(request))
 
 
 def is_test_file(path: Path) -> bool:

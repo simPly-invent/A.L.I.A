@@ -30,7 +30,7 @@ from schemas.tools.limits import (
     NETWORK_IMPORTS,
     WORKSPACE_MCP_SERVER,
 )
-from src import journal, speech
+from src import journal, latency, speech
 from src.chat_session import ChatSession
 from src.display_func import (
     show_answer,
@@ -66,6 +66,7 @@ HELP = """\
 /keys          position de la rotation des cles API par provider
 /tokens        tokens consommes et taille de l'historique
 /bench         rate limits par modele et modeles encore valides
+/latence       temps de reponse des derniers tours, etape par etape
 /clear         oublie la conversation
 /exit          quitte (ou Ctrl+D)
 Une ligne finissant par \\ continue sur la ligne suivante."""
@@ -273,6 +274,8 @@ def run_command(session: ChatSession, line: str) -> bool:
             index, total = session.rotator.position(provider.api_key_env)
             state = f"cle {index}/{total}" if total else "aucune cle"
             print(f"{provider.name:10} {state}")
+    elif name in ("/latence", "/latency"):
+        print(latency.report())
     elif name == "/bench":
         print(session.bench())
     elif name == "/tokens":
@@ -311,8 +314,7 @@ def repl(session: ChatSession) -> None:
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
     voice = speech.AnswerVoice(lambda: session.voice)
-    # The answer is read once written in full, not as it streams:
-    # fed sentence by sentence, XTTS lost its diction.
+    session.on_answer = voice.heard
     while True:
         try:
             line = read_message(session.suggestion)
@@ -326,7 +328,9 @@ def repl(session: ChatSession) -> None:
                 return
             continue
         speech.stop()
+        latency.begin(spoken=False)
         answer = session.turn(line)
+        latency.mark("done")
         show_answer(answer)
         voice.done(answer, answer.startswith(("[provider error", "[turn ")))
         show_turn_stats(session.session_in, session.session_out,
