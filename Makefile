@@ -1,7 +1,7 @@
 MODEL ?= qwen/qwen3.8-27b
 ENV_FILE ?= $(CURDIR)/.env
 RC ?= $(HOME)/.$(notdir $(shell echo $$SHELL))rc
-ALIA_ALIAS = alias alia='uv run --project $(CURDIR) --env-file $(ENV_FILE) alia'
+FRIDAY_ALIAS = alias friday='uv run --project $(CURDIR) --env-file $(ENV_FILE) friday'
 
 install:
 	uv sync
@@ -44,34 +44,38 @@ keys-new:
 
 alias:
 	@touch $(RC)
-	@grep -vE '^alias (openloi|freecode|jarvis|alia)=' $(RC) > $(RC).tmp || true
+	@grep -vE '^alias (openloi|freecode|jarvis|alia|friday)=' $(RC) > $(RC).tmp || true
 	@cat $(RC).tmp > $(RC) && rm -f $(RC).tmp
-	@echo "$(ALIA_ALIAS)" >> $(RC)
-	@echo "Alias alia ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
+	@echo "$(FRIDAY_ALIAS)" >> $(RC)
+	@echo "Alias friday ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
 
 # French voices reading the answers, named in src/speech.py: Piper
 # everywhere (about 75 MB), XTTS too on Apple Silicon (about 2 GB,
 # non-commercial); and Whisper, transcribing /talk (src/listen.py, about
-# 500 MB). alia downloads them itself otherwise, on first use.
+# 500 MB). friday downloads them itself otherwise, on first use.
 voice:
 	@uv run python -c "from src import listen, speech; \
 		speech.download_voices(); listen.download_model()"
 
 
 banner:
-	@printf '\033[1;38;5;118m%s\033[0m\n' '██████╗  ██████╗   ██████╗       ██╗ ███████╗  ██████╗ ████████╗'
-	@printf '\033[1;38;5;82m%s\033[0m\n' '██╔══██╗ ██╔══██╗ ██╔═══██╗      ██║ ██╔════╝ ██╔════╝ ╚══██╔══╝'
-	@printf '\033[1;38;5;46m%s\033[0m\n' '██████╔╝ ██████╔╝ ██║   ██║      ██║ █████╗   ██║         ██║'
-	@printf '\033[1;38;5;40m%s\033[0m\n' '██╔═══╝  ██╔══██╗ ██║   ██║ ██   ██║ ██╔══╝   ██║         ██║'
-	@printf '\033[1;38;5;34m%s\033[0m\n' '██║      ██║  ██║ ╚██████╔╝ ╚█████╔╝ ███████╗ ╚██████╗    ██║'
-	@printf '\033[1;38;5;28m%s\033[0m\n' '╚═╝      ╚═╝  ╚═╝  ╚═════╝   ╚════╝  ╚══════╝  ╚═════╝    ╚═╝'
-	@printf '\033[1;38;5;118m%s\033[0m\n' '     ██╗  █████╗  ██████╗  ██╗   ██╗ ██╗ ███████╗'
-	@printf '\033[1;38;5;82m%s\033[0m\n' '     ██║ ██╔══██╗ ██╔══██╗ ██║   ██║ ██║ ██╔════╝'
-	@printf '\033[1;38;5;46m%s\033[0m\n' '     ██║ ███████║ ██████╔╝ ██║   ██║ ██║ ███████╗'
-	@printf '\033[1;38;5;40m%s\033[0m\n' '██   ██║ ██╔══██║ ██╔══██╗ ╚██╗ ██╔╝ ██║ ╚════██║'
-	@printf '\033[1;38;5;34m%s\033[0m\n' '╚█████╔╝ ██║  ██║ ██║  ██║  ╚████╔╝  ██║ ███████║'
-	@printf '\033[1;38;5;28m%s\033[0m\n' ' ╚════╝  ╚═╝  ╚═╝ ╚═╝  ╚═╝   ╚═══╝   ╚═╝ ╚══════╝'
+	@printf '\033[1;38;5;118m%s\033[0m\n' '███████╗ ██████╗  ██╗ ██████╗   █████╗  ██╗   ██╗'
+	@printf '\033[1;38;5;82m%s\033[0m\n' '██╔════╝ ██╔══██╗ ██║ ██╔══██╗ ██╔══██╗ ╚██╗ ██╔╝'
+	@printf '\033[1;38;5;46m%s\033[0m\n' '█████╗   ██████╔╝ ██║ ██║  ██║ ███████║  ╚████╔╝'
+	@printf '\033[1;38;5;40m%s\033[0m\n' '██╔══╝   ██╔══██╗ ██║ ██║  ██║ ██╔══██║   ╚██╔╝'
+	@printf '\033[1;38;5;34m%s\033[0m\n' '██║      ██║  ██║ ██║ ██████╔╝ ██║  ██║    ██║'
+	@printf '\033[1;38;5;28m%s\033[0m\n' '╚═╝      ╚═╝  ╚═╝ ╚═╝ ╚═════╝  ╚═╝  ╚═╝    ╚═╝'
 
+
+# The VS Code extension (vscode/), packaged and installed; vsce needs
+# Node 20 or later.
+.PHONY: vscode
+vscode:
+	@node -e 'process.exit(+process.versions.node.split(".")[0] < 20)' \
+		|| { echo "Node 20 ou plus requis pour vsce (node $$(node -v))"; exit 1; }
+	cd vscode && npx --yes @vscode/vsce package --allow-missing-repository \
+		--skip-license --out friday.vsix
+	code --install-extension vscode/friday.vsix
 
 chat:
 	uv run python -m agent_chat $(if $(MODEL),--model-name $(MODEL))

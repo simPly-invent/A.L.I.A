@@ -6,6 +6,9 @@ before its answer is accepted, a general spoken question goes to a quick
 model. Keyword patterns cannot tell "comment corriger ce bug ?" from
 "corrige ce bug", nor what "oui, vas-y" agrees to. So a fast model reads
 the message, with the last exchange for context, and answers in JSON.
+For a short message, it also rewrites it: typos, speech-to-text slips
+and broken sentences fixed, so that the model answering it reads a clear
+request.
 
 The patterns stay as the fallback: no key for the model, a network error,
 a 429, a timeout, or a reply that is not the JSON asked for.
@@ -22,13 +25,17 @@ import httpx
 
 from llm import make_llm
 
-# Model reading the requests; ALIA_INTENT_MODEL names another one, or
+# Model reading the requests; FRIDAY_INTENT_MODEL names another one, or
 # none (the patterns alone) when empty.
-INTENT_MODEL_ENV = "ALIA_INTENT_MODEL"
+INTENT_MODEL_ENV = "FRIDAY_INTENT_MODEL"
 INTENT_MODEL = "openai/gpt-oss-20b"
 INTENT_TIMEOUT_SECONDS = 6.0
 # gpt-oss reasons before it answers: its reasoning counts in max_tokens.
 INTENT_MAX_TOKENS = 600
+REWRITE_MAX_TOKENS = 1_000
+# Longer messages, or ones holding code, are sent as written: a long one
+# is rarely dashed off, and a rewrite could alter the code.
+REWRITE_MAX_CHARS = 600
 INTENT_REQUEST_CHARS = 2_000
 INTENT_CONTEXT_CHARS = 600
 KINDS = ("chat", "explain", "read", "run", "change")
@@ -71,6 +78,18 @@ references: the documents (.md, .pdf, .txt, .rst) the message asks to \
 implement or follow, which must not be changed themselves.
 """
 
+REWRITE_PROMPT = """\
+Add one more key to the JSON object, "rewrite": the message rewritten \
+so that the assistant understands it best. Fix the typos, the missing \
+words, the speech-to-text slips and the broken grammar; make a vague \
+reference explicit only when the previous exchange says what it is. \
+Keep its language, its meaning and every request in it: add no \
+requirement, no guess and no answer, and never drop a part. Keep file \
+names, paths, identifiers, commands, numbers and quoted text exactly as \
+written. Write it as the user, in the first person. "rewrite" is "" when \
+the message is already clear.
+"""
+
 
 @dataclass(frozen=True)
 class Intent:
@@ -83,6 +102,8 @@ class Intent:
     tests_only: bool = False
     renames: tuple[tuple[str, str], ...] = ()
     references: tuple[str, ...] = ()
+    # The message rewritten clearly; "" to send it as written.
+    rewrite: str = ""
     source: str = "patterns"
 
     @property
@@ -120,6 +141,7 @@ def parse_intent(text: str) -> Intent | None:
     references = tuple(
         path for path in data.get("references") or []
         if isinstance(path, str) and path.strip())
+    rewrite = data.get("rewrite")
     return Intent(
         kind=data["kind"],
         about_project=data.get("about_project") is True,
@@ -127,8 +149,24 @@ def parse_intent(text: str) -> Intent | None:
         tests_only=data.get("tests_only") is True,
         renames=renames,
         references=references,
+        rewrite=rewrite.strip() if isinstance(rewrite, str) else "",
         source="model",
     )
+
+
+def rewritable(request: str) -> bool:
+    """A message the intent model may rewrite: short, and without code."""
+    return (len(request) <= REWRITE_MAX_CHARS and "```" not in request
+            and "~~~" not in request)
+
+
+def new_wording(request: str, rewrite: str) -> bool:
+    """True when `rewrite` differs from `request` by more than spaces and
+    case."""
+    def squeeze(text: str) -> str:
+        return " ".join(text.lower().split())
+
+    return bool(rewrite) and squeeze(rewrite) != squeeze(request)
 
 
 def intent_model(available: list[str]) -> str | None:
@@ -137,10 +175,11 @@ def intent_model(available: list[str]) -> str | None:
     return model if model and model in available else None
 
 
-def ask_intent(model: str, request: str,
-               context: list[dict]) -> tuple[Intent | None, int, int]:
+def ask_intent(model: str, request: str, context: list[dict],
+               rewrite: bool = False) -> tuple[Intent | None, int, int]:
     """The model's reading of `request`, None when it fails; also input
-    and output tokens. `context` is the previous exchange."""
+    and output tokens. `context` is the previous exchange; `rewrite` asks
+    for the message rewritten too."""
     content = request[:INTENT_REQUEST_CHARS]
     if context:
         earlier = "\n".join(
@@ -152,9 +191,11 @@ def ask_intent(model: str, request: str,
     llm.timeout = INTENT_TIMEOUT_SECONDS
     if model.startswith("openai/gpt-oss"):
         llm.extra_payload["reasoning_effort"] = "low"
+    prompt = INTENT_PROMPT + REWRITE_PROMPT if rewrite else INTENT_PROMPT
     try:
-        result = llm(INTENT_PROMPT, [{"role": "user", "content": content}],
-                     max_tokens=INTENT_MAX_TOKENS)
+        result = llm(prompt, [{"role": "user", "content": content}],
+                     max_tokens=(REWRITE_MAX_TOKENS if rewrite
+                                 else INTENT_MAX_TOKENS))
     except (httpx.HTTPError, RuntimeError):
         return None, 0, 0
     return (parse_intent(result.text), result.input_tokens,

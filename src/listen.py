@@ -9,9 +9,9 @@ QUICK_SEND_SILENCE_SECONDS when the text heard ends a sentence: a spoken
 "point" cannot be the signal, Whisper hears it as punctuation or as
 another word. Then clear() starts the next message. On Apple Silicon,
 Whisper runs on the GPU (mlx-whisper), several times faster than on the
-CPU; ALIA_STT=faster keeps faster-whisper. While
-paused (alia thinking or speaking) the microphone is ignored, so that
-alia never hears itself. Each piece is cleaned of the background noise
+CPU; FRIDAY_STT=faster keeps faster-whisper. While
+paused (friday thinking or speaking) the microphone is ignored, so that
+friday never hears itself. Each piece is cleaned of the background noise
 (fan, keyboard, room) before Whisper hears it, keeping the voice.
 """
 from __future__ import annotations
@@ -31,20 +31,20 @@ import numpy as np
 
 # Whisper model: change it, then run `make voice`.
 STT_MODEL = "small"
-STT_ENV = "ALIA_STT"
+STT_ENV = "FRIDAY_STT"
 MLX_REPO = f"mlx-community/whisper-{STT_MODEL}-mlx"
 LANGUAGE = "fr"
 # Vocabulary hint for Whisper.
-PROMPT = ("Conversation avec Alia, assistante de programmation : Python, "
+PROMPT = ("Conversation avec Friday, assistante de programmation : Python, "
           "liste, tuple, dictionnaire, classe, fonction, variable, fichier, "
           "Docker, commit, push, API, terminal.")
-# Microphone: ALIA_MIC names one (part of its name), otherwise the Mac's
+# Microphone: FRIDAY_MIC names one (part of its name), otherwise the Mac's
 # own, so that a Bluetooth headset is never switched to its phone profile
 # (its sound would be a call's); else the system's default. A microphone still
 # silent MIC_READY_SECONDS after opening (a headset switching profile, or
 # not worn) is replaced; one sending nothing for MIC_LOST_SECONDS was
 # disconnected, and the choice is made again.
-MIC_ENV = "ALIA_MIC"
+MIC_ENV = "FRIDAY_MIC"
 BUILT_IN_MIC = re.compile(r"macbook|imac|built-in|intégré|internal",
                           re.IGNORECASE)
 MIC_READY_SECONDS = 4.0
@@ -85,8 +85,8 @@ NOISE_SECONDS = 1.0
 FILLER = re.compile(r"\W*(?:h?m+|euh+|heu+|ah+|oh+|hein|bah|ben|bon)\W*",
                     re.IGNORECASE)
 # Her name, as Whisper may write it.
-NAME = r"(?:alia|alya|aliya)"
-# A message that is only a farewell ("Au revoir Alia") ends /talk.
+NAME = r"(?:friday|fra[iïy]+d[aeéè]+[iy]?|fraideille)"
+# A message that is only a farewell ("Au revoir Friday") ends /talk.
 FAREWELL = re.compile(
     r"\W*(?:(?:bon|bien|alors)\W+)?(?:au revoir|bonne nuit|bye|salut|à plus"
     r"|fin de l'écoute|arr[êe]te (?:l'écoute|d'écouter)|stop)"
@@ -112,7 +112,7 @@ def silent_stderr() -> Iterator[None]:
 
 
 def microphones(skip: set[str]) -> list[tuple[int, str]]:
-    """The input devices to try, best first: the one ALIA_MIC names,
+    """The input devices to try, best first: the one FRIDAY_MIC names,
     the Mac's own, the system's default. The device list is read again,
     so that a device connected or gone since is seen."""
     import sounddevice

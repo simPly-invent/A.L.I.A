@@ -1,0 +1,118 @@
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  margin: 0;
+  padding: 0 8px;
+  box-sizing: border-box;
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+  color: var(--vscode-foreground);
+}
+
+#status {
+  padding: 6px 0;
+  font-size: 0.9em;
+  color: var(--vscode-descriptionForeground);
+}
+
+#messages {
+  flex: 1;
+  overflow-y: auto;
+}
+
+#messages > div {
+  margin: 6px 0;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+
+.user {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--vscode-input-background);
+}
+
+.answer.failed,
+.error {
+  color: var(--vscode-errorForeground);
+}
+
+.notice,
+.info,
+.step summary {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+}
+
+.step summary {
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+pre {
+  margin: 4px 0;
+  padding: 6px;
+  overflow-x: auto;
+  white-space: pre;
+  font-family: var(--vscode-editor-font-family);
+  font-size: var(--vscode-editor-font-size);
+  background: var(--vscode-textCodeBlock-background);
+}
+
+pre.observation {
+  color: var(--vscode-descriptionForeground);
+}
+
+a {
+  cursor: pointer;
+  color: var(--vscode-textLink-foreground);
+}
+
+#approval {
+  margin: 6px 0;
+  padding: 6px;
+  border: 1px solid var(--vscode-focusBorder);
+  border-radius: 4px;
+}
+
+#prompt {
+  padding: 8px 0;
+}
+
+textarea,
+input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px;
+  font-family: inherit;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  resize: vertical;
+}
+
+.buttons {
+  display: flex;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+button {
+  padding: 4px 10px;
+  border: none;
+  cursor: pointer;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+}
+
+button.secondary {
+  color: var(--vscode-button-secondaryForeground);
+  background: var(--vscode-button-secondaryBackground);
+}
+
+[hidden] {
+  display: none !important;
+}

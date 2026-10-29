@@ -1,7 +1,7 @@
-"""Full-screen interface of alia: a holographic HUD, cyan on night blue.
+"""Full-screen interface of friday: a holographic HUD, cyan on night blue.
 
 A home screen (the arc reactor, the name, the prompt) turns into a session
-view on the first message: a frame titled A.L.I.A with its live state
+view on the first message: a frame titled F.R.I.D.A.Y with its live state
 (online, thinking, speaking, listening), the session title and tokens, the
 conversation, the prompt box, and a footer with the project, the provider
 and the voice. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
@@ -50,7 +50,7 @@ from schemas.tools.limits import (
 from src import journal, latency, listen, speech
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
-from src.display_func import clip_lines, set_listener
+from src.display_func import clip_lines, farewell, greeting, set_listener
 from src.watcher import RepoWatcher, review
 
 VERSION = "0.1.0"
@@ -75,7 +75,7 @@ AGENTS = {True: ("Build", PRIMARY), False: ("Chat", ACCENT)}
 
 # The arc reactor: rays around a core, three lines.
 REACTOR = (" ╲ │ ╱ ", "──", " ◉ ", "──", " ╱ │ ╲ ")
-NAME = "A · L · I · A"
+NAME = "F · R · I · D · A · Y"
 MOTTO = "assistante logicielle intelligente et attentive"
 
 COMMANDS = [
@@ -85,13 +85,14 @@ COMMANDS = [
     ("/agent", "agent Build : lit et modifie les fichiers"),
     ("/chat", "agent Chat : conversation sans outils"),
     ("/check", "verification du resultat (on|off)"),
+    ("/rewrite", "reformule chaque message court avant envoi (on|off)"),
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
     ("/voice", "voix on/off : lit les réponses à voix haute, sauf le code"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
-    ("/diff", "ce que alia a modifie depuis le lancement"),
+    ("/diff", "ce que friday a modifie depuis le lancement"),
     ("/watch", "mentor : commente tes modifications en direct (on|off)"),
     ("/talk", "conversation au micro, reponse quand tu te tais (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
@@ -117,7 +118,7 @@ TIPS = [
     ("Tab", " pour basculer entre les agents Build et Chat"),
     ("Ctrl+P", " ouvre la palette de commandes"),
     ("/models", " pour changer de modele"),
-    ("/diff", " montre ce que alia a modifie"),
+    ("/diff", " montre ce que friday a modifie"),
     ("Shift+Enter", " ou Ctrl+J insere une nouvelle ligne"),
     ("Esc Esc", " interrompt le tour en cours"),
     ("Ctrl+W", " ouvre le mentor qui commente tes modifications"),
@@ -141,7 +142,7 @@ TALK_STATES = {
     "listening": ("j'écoute", SUCCESS),
     "hearing": ("je t'entends", WARNING),
     "transcribing": ("transcription", PRIMARY),
-    "paused": ("alia répond", MUTED),
+    "paused": ("friday répond", MUTED),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
@@ -150,13 +151,11 @@ REVEAL_MIN_SECONDS = 0.05
 # runs a little ahead of the voice.
 REVEAL_PACE = 0.85
 HISTORY_SHOWN = 15
-# Spoken when /talk starts.
-TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
-# Spoken when /talk ends on a farewell ("Au revoir Alia").
-TALK_FAREWELL = "Au revoir, monsieur."
+# Spoken when /talk starts, after the greeting of the time of day.
+TALK_GREETING = "Comment puis-je vous aider ?"
 TALK_FULL_LEVEL = 0.15
 # A spoken message still unanswered aloud after this long gets a short
-# acknowledgment ("Je regarde."): alia heard.
+# acknowledgment ("Je regarde."): friday heard.
 ACK_DELAY_SECONDS = 1.2
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
@@ -199,7 +198,8 @@ def logo() -> Text:
         text.append_text(line)
         text.append("\n")
     text.append(f"\n{NAME}\n", style=f"bold {PRIMARY}")
-    text.append(f"─── {MOTTO} ───", style=MUTED)
+    text.append(f"─── {MOTTO} ───\n\n", style=MUTED)
+    text.append(greeting(), style=TEXT)
     return text
 
 
@@ -290,7 +290,7 @@ class PromptInput(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         area = self.area
-        app: AliaApp = self.app  # type: ignore[assignment]
+        app: FridayApp = self.app  # type: ignore[assignment]
         key = event.key
         handled = True
         if area.completing and key in ("up", "down"):
@@ -393,7 +393,7 @@ class PromptArea(Vertical):
         load.update(bar)
 
     def refresh_status(self) -> None:
-        app: AliaApp = self.app  # type: ignore[assignment]
+        app: FridayApp = self.app  # type: ignore[assignment]
         session = app.session
         name, color = AGENTS[session.use_tools]
         line = Text()
@@ -601,8 +601,8 @@ class WatchPanel(Vertical):
         notes.scroll_end(animate=False)
 
 
-class AliaApp(App[None]):
-    """The alia TUI."""
+class FridayApp(App[None]):
+    """The friday TUI."""
 
     CSS = f"""
     Screen {{ background: {BACKGROUND}; color: {TEXT}; layers: base; }}
@@ -842,7 +842,7 @@ class AliaApp(App[None]):
         if not frames:
             return
         frame = frames.first()
-        frame.border_title = "A.L.I.A"
+        frame.border_title = "F.R.I.D.A.Y"
         talk = self.talk
         state = ("◉ parle" if speech.speaking() else
                  "◉ réfléchit" if self.busy else
@@ -915,13 +915,13 @@ class AliaApp(App[None]):
 
     def refresh_overlay(self) -> None:
         """Warm-up bar or /talk panel in place of the prompt, the prompt
-        back after them; the microphone is muted while alia thinks,
+        back after them; the microphone is muted while friday thinks,
         speaks or its voice warms up."""
         progress = speech.warming()
         talk = self.talk
         if talk is not None:
             speaking = speech.speaking()
-            # Muted while alia speaks: she is never cut off.
+            # Muted while friday speaks: she is never cut off.
             talk.paused = progress is not None or speaking or self.busy
             if talk.state == "error":
                 self.notify(f"micro : {talk.error}", severity="error")
@@ -964,7 +964,7 @@ class AliaApp(App[None]):
         if self.talk_text:
             view.append(self.talk_text, style=TEXT)
         else:
-            view.append("parle, alia répond quand tu te tais",
+            view.append("parle, friday répond quand tu te tais",
                         style=MUTED)
         view.append("\n\n")
         view.append_text(keys_hint(("ctrl+t", "quitter l'écoute"),
@@ -980,7 +980,7 @@ class AliaApp(App[None]):
                     self.heard, text, finished))
             self.talk.start()
             if self.session.voice:
-                speech.speak(TALK_GREETING)
+                speech.speak(f"{greeting()} {TALK_GREETING}")
         elif not on and self.talk is not None:
             self.talk.stop()
             self.talk = None
@@ -1001,8 +1001,8 @@ class AliaApp(App[None]):
             if listen.FAREWELL.fullmatch(message):
                 self.set_talk(False)
                 if self.session.voice:
-                    speech.speak(TALK_FAREWELL)
-                self.notify("écoute : off, au revoir monsieur")
+                    speech.speak(farewell())
+                self.notify(f"écoute : off. {farewell()}")
             elif message and not listen.FILLER.fullmatch(message):
                 self.start_turn(message, spoken=True)
 
@@ -1020,7 +1020,7 @@ class AliaApp(App[None]):
             self.action_command(text)
             return
         if self.busy:
-            self.notify("alia travaille encore (esc pour interrompre)",
+            self.notify("friday travaille encore (esc pour interrompre)",
                         severity="warning")
             return
         self.start_turn(text)
@@ -1035,7 +1035,7 @@ class AliaApp(App[None]):
         if name == "/talk":
             on = self.talk is None if arg not in ("on", "off") else arg == "on"
             self.set_talk(on)
-            self.notify("écoute : on, alia répond quand tu te tais" if on
+            self.notify("écoute : on, friday répond quand tu te tais" if on
                         else "écoute : off")
             return
         if self.busy:
@@ -1053,6 +1053,11 @@ class AliaApp(App[None]):
                 session.check_work = arg == "on"
             self.notify(f"verification : "
                         f"{'on' if session.check_work else 'off'}")
+        elif name == "/rewrite":
+            if arg in ("on", "off"):
+                session.rewrite = arg == "on"
+            self.notify(f"reformulation : "
+                        f"{'on' if session.rewrite else 'off'}")
         elif name == "/confirm":
             if arg in ("on", "off"):
                 session.confirm_steps = arg == "on"
@@ -1506,7 +1511,7 @@ class AliaApp(App[None]):
 
     @work(thread=True, group="watch", exit_on_error=False)
     def watch_loop(self, stop: threading.Event) -> None:
-        """Run the mentor; an unexpected error stops it, never alia."""
+        """Run the mentor; an unexpected error stops it, never friday."""
         try:
             self.mentor(stop)
         except Exception as error:  # noqa: BLE001
@@ -1638,7 +1643,7 @@ class AliaApp(App[None]):
 
 def run_tui(session: ChatSession) -> None:
     try:
-        AliaApp(session).run()
+        FridayApp(session).run()
     finally:
         # A Ctrl+C during shutdown skips on_unmount: errors raised after
         # must go to the terminal, not to a TUI with no widget left.

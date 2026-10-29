@@ -1,0 +1,66 @@
+{
+  "name": "friday",
+  "displayName": "Friday",
+  "description": "Friday, the coding agent, in a VS Code side panel.",
+  "version": "0.0.1",
+  "publisher": "mobenais",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["AI", "Chat"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "friday",
+          "title": "Friday",
+          "icon": "media/friday.svg"
+        }
+      ]
+    },
+    "views": {
+      "friday": [
+        {
+          "type": "webview",
+          "id": "friday.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "friday.restart", "title": "Friday: Restart", "icon": "$(refresh)" },
+      { "command": "friday.clear", "title": "Friday: Clear conversation", "icon": "$(clear-all)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "friday.clear", "when": "view == friday.chat", "group": "navigation" },
+        { "command": "friday.restart", "when": "view == friday.chat", "group": "navigation" }
+      ]
+    },
+    "configuration": {
+      "title": "Friday",
+      "properties": {
+        "friday.projectPath": {
+          "type": "string",
+          "default": "",
+          "description": "Directory of the A.L.I.A repository (where pyproject.toml and .env are)."
+        },
+        "friday.command": {
+          "type": "string",
+          "default": "",
+          "description": "Full command starting friday in stdio mode. Empty: uv run --project <projectPath> --env-file <projectPath>/.env friday --stdio."
+        },
+        "friday.args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra arguments for friday, e.g. [\"--model-name\", \"qwen/qwen3.8-27b\"]."
+        }
+      }
+    }
+  }
+}

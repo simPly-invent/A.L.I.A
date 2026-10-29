@@ -6,10 +6,10 @@ code is not read at all.
 
 On Apple Silicon the voice is XTTS-v2's " Black", on the GPU
 (about 2 GB, loaded in the background by warm_up(): the TUI shows its
-progress). Elsewhere, or with ALIA_TTS=piper, it is Piper's French
+progress). Elsewhere, or with FRIDAY_TTS=piper, it is Piper's French
 "pierre" (fr_FR-upmc-medium). `make voice` downloads them. Without either,
 the system voice reads: `say` on macOS (Thomas, or the one named by
-ALIA_VOICE), `espeak` elsewhere.
+FRIDAY_VOICE), `espeak` elsewhere.
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from . import latency
 TTS_COMMANDS = ("say", "espeak-ng", "espeak")
 PLAYERS = ("afplay", "paplay", "aplay")
 DEFAULT_VOICE = {"say": "Thomas", "espeak-ng": "fr", "espeak": "fr"}
-VOICE_ENV = "ALIA_VOICE"
+VOICE_ENV = "FRIDAY_VOICE"
 # say's rate, in words per minute.
 SAY_RATE = "190"
 # Voices: change a name, then run `make voice`. XTTS_VOICE is one of the
@@ -58,7 +58,7 @@ XTTS_VOICE = "Ana Florence"
 # a French one does not. Its latents are computed once (a few seconds),
 # then kept beside the files until they change.
 XTTS_CLONE_DIR = Path(os.environ.get(
-    "ALIA_VOICE_DIR", Path.home() / ".local" / "share" / "alia" / "voice"))
+    "FRIDAY_VOICE_DIR", Path.home() / ".local" / "share" / "friday" / "voice"))
 XTTS_CLONE_FILE = ".latents.pt"
 # All of each file is heard (30 s by default), and up to
 # XTTS_CLONE_TONE_SECONDS of the whole for the intonation (6 by default).
@@ -68,13 +68,13 @@ XTTS_CLONE_RATE = 22050
 # Piper voices: https://huggingface.co/rhasspy/piper-voices
 PIPER_VOICE = "fr_FR-upmc-medium"
 PIPER_SPEAKER = 1  # multi-voice model: 1 is "pierre", 0 "jessica"
-PIPER_DIR = Path(os.environ.get("ALIA_PIPER_DIR",
-                                Path.home() / ".cache" / "alia" / "piper"))
+PIPER_DIR = Path(os.environ.get("FRIDAY_PIPER_DIR",
+                                Path.home() / ".cache" / "friday" / "piper"))
 PIPER_MODEL = PIPER_DIR / f"{PIPER_VOICE}.onnx"
 PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 # Below 1 speaks faster.
 PIPER_LENGTH_SCALE = 0.9
-ENGINE_ENV = "ALIA_TTS"
+ENGINE_ENV = "FRIDAY_TTS"
 XTTS_SPEED = 1.25
 # XTTS gets whole sentences, grouped up to XTTS_PIECE_CHARS (its limit
 # in French is 273), each piece in one call, never streamed in chunks:
@@ -119,9 +119,9 @@ XTTS_RATE = 24000
 # piece): what follows the text's last word (invented syllables, a hum)
 # is cut, and a piece read with a part missing (XTTS stopped in the
 # middle, then babbled) or with invented words is synthesized again, at
-# most CHECK_RETRIES times; the best reading is kept. ALIA_TTS_CHECK=0
+# most CHECK_RETRIES times; the best reading is kept. FRIDAY_TTS_CHECK=0
 # turns it off; without Whisper (`make voice`) it is off.
-CHECK_ENV = "ALIA_TTS_CHECK"
+CHECK_ENV = "FRIDAY_TTS_CHECK"
 CHECK_RATE = 16000
 CHECK_RETRIES = 2
 # Letters of the text found in what Whisper heard (a good reading:
@@ -159,8 +159,8 @@ ASIDE_PAUSE_SECONDS = 0.2
 # per voice into ACK_DIR.
 ACK_PHRASES = ("Je regarde.", "D'accord, je m'en occupe.", "Un instant.",
                "Je m'en occupe.")
-ACK_DIR = Path(os.environ.get("ALIA_ACK_DIR",
-                              Path.home() / ".cache" / "alia" / "ack"))
+ACK_DIR = Path(os.environ.get("FRIDAY_ACK_DIR",
+                              Path.home() / ".cache" / "friday" / "ack"))
 LONG_PAUSE = "\ue000"
 SHORT_PAUSE = "\ue001"
 ASIDE_PAUSE = "\ue002"
@@ -258,7 +258,7 @@ def audio_player() -> str | None:
 
 
 def xtts_ready() -> bool:
-    """Apple Silicon with XTTS installed, unless ALIA_TTS says otherwise
+    """Apple Silicon with XTTS installed, unless FRIDAY_TTS says otherwise
     or loading it already failed."""
     return (os.environ.get(ENGINE_ENV, "xtts") == "xtts"
             and sys.platform == "darwin" and platform.machine() == "arm64"
@@ -531,7 +531,7 @@ def prepare_acks(engine: str) -> None:
 
 
 def acknowledge() -> bool:
-    """Say one of the ACK_PHRASES, for an answer slow to come: alia heard.
+    """Say one of the ACK_PHRASES, for an answer slow to come: friday heard.
     False when none is ready or one is being said. stop() cuts it; the
     answer's reading waits for its end."""
     global _ack
@@ -575,7 +575,7 @@ def sounded(generation: int) -> None:
 
 
 def checker() -> Any:
-    """Whisper, to hear what XTTS said; None when ALIA_TTS_CHECK=0 or
+    """Whisper, to hear what XTTS said; None when FRIDAY_TTS_CHECK=0 or
     when it was not downloaded: it is never downloaded here. The warm-up
     and the first reading may ask at once: it is loaded only once."""
     with _check_lock:
@@ -1238,7 +1238,7 @@ def play_files(first: Audio, ready: queue.Queue[Audio | None],
     plays as one file: starting it costs over half a second."""
     player = str(audio_player())
     batch: list[Audio | None] = [first]
-    with tempfile.TemporaryDirectory(prefix="alia-voice-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="friday-voice-") as tmp:
         for index in itertools.count():
             while batch[-1] is not None and not ready.empty():
                 batch.append(ready.get())

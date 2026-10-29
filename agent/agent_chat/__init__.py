@@ -1,12 +1,12 @@
-"""alia: interactive coding chat on the current directory."""
+"""friday: interactive coding chat on the current directory."""
 
 import os
 import sys
 
 # `python -m agent_chat` puts the current directory first on sys.path, so
 # a project of the user with its own `src/` or `agent/` package would
-# shadow alia's: drop it before anything imports them, unless it is
-# alia's own root.
+# shadow friday's: drop it before anything imports them, unless it is
+# friday's own root.
 _ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CWD = os.path.realpath(os.getcwd())
 if _CWD != _ROOT:

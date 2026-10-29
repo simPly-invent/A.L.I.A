@@ -1,4 +1,4 @@
-"""Helpers shared by the alia CLI."""
+"""Helpers shared by the friday CLI."""
 
 from __future__ import annotations
 

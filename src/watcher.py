@@ -151,7 +151,7 @@ def review(llm: LLMProvider, root: Path, diff: str, notes: list[str],
            language: str = "French") -> tuple[str, int, int]:
     """The mentor's remarks on `diff`; also input and output tokens.
 
-    `by_agent` says the changes come from alia's agent, which the
+    `by_agent` says the changes come from friday's agent, which the
     mentor then explains instead of reviewing; `final` asks for the summary
     of the agent's whole turn, `files` being every file it changed. `notes`
     are the latest remarks, sent back so that they are not repeated.

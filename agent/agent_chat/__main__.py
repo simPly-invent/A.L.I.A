@@ -1,4 +1,4 @@
-"""alia: interactive coding chat on a project directory.
+"""friday: interactive coding chat on a project directory.
 
 The model reaches the project through the workspace MCP server, from the
 sandbox; API keys are read from the environment, never from the command
@@ -33,6 +33,8 @@ from schemas.tools.limits import (
 from src import journal, latency, speech
 from src.chat_session import ChatSession
 from src.display_func import (
+    farewell,
+    greeting,
     show_answer,
     show_diff,
     show_error,
@@ -51,13 +53,14 @@ HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
 /check [on|off] verifie le resultat contre la demande avant de finir
+/rewrite [on|off] reformule chaque message court avant de l'envoyer
 /confirm [on|off] demande ton accord avant chaque etape de l'agent
 /commands [on|off] demande ton accord avant chaque commande systeme
 /allow [commande] liste ou ajoute une commande toujours autorisee
 /disallow commande retire une commande de la liste
 /diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
 /voice [on|off] bascule la voix : lit les reponses, sauf le code
-/diff [chemin] ce que alia a modifie depuis le lancement
+/diff [chemin] ce que friday a modifie depuis le lancement
 /undo          annule les modifications de fichiers du dernier tour
 /history [mot] conversations passees, ou celles contenant un mot
 /resume n      reprend la conversation n de /history
@@ -73,7 +76,7 @@ Une ligne finissant par \\ continue sur la ligne suivante."""
 
 
 def parse_chat_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="alia")
+    parser = argparse.ArgumentParser(prog="friday")
     parser.add_argument("--root", type=Path, default=Path.cwd(),
                         help="project directory (default: current one)")
     parser.add_argument("--model-name", default=None)
@@ -88,6 +91,9 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--no-network", action="store_true",
                         help="cut the sandbox from the internet and drop "
                              "the web tools")
+    parser.add_argument("--no-rewrite", action="store_true",
+                        help="send each message as written, without "
+                             "rewriting it first")
     parser.add_argument("--confirm", action="store_true",
                         help="ask before running each step of the agent")
     parser.add_argument("--no-voice", action="store_true",
@@ -95,6 +101,9 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--plain", action="store_true",
                         help="line-based interface instead of the "
                              "full-screen one")
+    parser.add_argument("--stdio", action="store_true",
+                        help="JSON lines on stdin/stdout, for an editor "
+                             "extension (implies --no-voice)")
     args = parser.parse_args()
     if not args.root.is_dir():
         parser.error(f"--root: not a directory: {args.root}")
@@ -127,7 +136,7 @@ def workspace_command(root: Path, allow_shell: bool,
 
 def use_project_python(root: Path) -> None:
     """Put a Python with pytest first in PATH for the commands the agent
-    runs: the project's .venv when it has one, then alia's own Python.
+    runs: the project's .venv when it has one, then friday's own Python.
     Without it, `python` is missing and `pytest` is not installed."""
     bins = [root / name / "bin" for name in (".venv", "venv")
             if (root / name / "bin" / "python").exists()]
@@ -138,7 +147,7 @@ def use_project_python(root: Path) -> None:
 
 def sandbox_config(root: Path, allow_network: bool,
                    restricted: bool = False) -> SandboxConfig:
-    """Sandbox rooted at the directory alia was started from."""
+    """Sandbox rooted at the directory friday was started from."""
     config = SandboxConfig(
         max_execution_time_seconds=CHAT_SANDBOX_TIMEOUT_SECONDS,
         allowed_directories=[str(root)],
@@ -195,6 +204,10 @@ def run_command(session: ChatSession, line: str) -> bool:
         if arg in ("on", "off"):
             session.check_work = arg == "on"
         print(f"verification : {'on' if session.check_work else 'off'}")
+    elif name == "/rewrite":
+        if arg in ("on", "off"):
+            session.rewrite = arg == "on"
+        print(f"reformulation : {'on' if session.rewrite else 'off'}")
     elif name == "/confirm":
         if arg in ("on", "off"):
             session.confirm_steps = arg == "on"
@@ -310,7 +323,8 @@ def wait_for_voice() -> None:
 
 def repl(session: ChatSession) -> None:
     mode = "agent" if session.use_tools else "chat"
-    print(f"alia sur {session.root} | {session.conf.model_name} | "
+    print(greeting())
+    print(f"friday sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
     voice = speech.AnswerVoice(lambda: session.voice)
@@ -319,12 +333,13 @@ def repl(session: ChatSession) -> None:
         try:
             line = read_message(session.suggestion)
         except (EOFError, KeyboardInterrupt):
-            print()
+            print(f"\n{farewell()}")
             return
         if not line:
             continue
         if line.startswith("/"):
             if not run_command(session, line):
+                print(farewell())
                 return
             continue
         speech.stop()
@@ -338,13 +353,15 @@ def repl(session: ChatSession) -> None:
 
 
 def move_old_data() -> None:
-    """Move the data kept under jarvis's former name to alia's, once."""
+    """Move the data kept under a former name (alia, then jarvis before
+    it) to friday's, once."""
     config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser()
     for base in (Path.home() / ".local" / "share", Path.home() / ".cache",
                  config):
-        old, new = base / "jarvis", base / "alia"
-        if old.is_dir() and not new.exists():
-            old.rename(new)
+        new = base / "friday"
+        for old in (base / "alia", base / "jarvis"):
+            if old.is_dir() and not new.exists():
+                old.rename(new)
 
 
 def main() -> None:
@@ -374,11 +391,15 @@ def main() -> None:
         session.journal = journal.Journal(args.root)
         session.preferred_model = args.model_name
         session.confirm_steps = args.confirm
+        session.rewrite = not args.no_rewrite
         session.confirm_commands = not args.allow_shell
-        session.voice = not args.no_voice
+        session.voice = not (args.no_voice or args.stdio)
         if session.voice:
             speech.warm_up()
-        if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if args.stdio:
+            from .stdio import run_stdio
+            run_stdio(session)
+        elif args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
             session.approve = approve_step
             repl(session)
         else:

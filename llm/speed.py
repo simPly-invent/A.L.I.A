@@ -4,7 +4,7 @@ Every request that succeeds updates its model's time, an exponential
 moving average kept across sessions in SPEED_FILE. A model slower than
 SLOW_REQUEST_SECONDS goes to the end of the list of models to use: at the
 start of a turn (unless one was chosen with --model-name or /model) and
-when a limit makes alia switch model. Among the others, the order of
+when a limit makes friday switch model. Among the others, the order of
 models.json stays the preference, so the fastest small model does not
 replace a better one that answers in time. A measure older than
 SPEED_TTL_SECONDS is forgotten, so a model that was slow once is tried
@@ -19,8 +19,8 @@ import time
 from pathlib import Path
 
 SPEED_FILE = Path(os.environ.get(
-    "ALIA_SPEED_FILE",
-    Path.home() / ".local" / "share" / "alia" / "speed.json"))
+    "FRIDAY_SPEED_FILE",
+    Path.home() / ".local" / "share" / "friday" / "speed.json"))
 SLOW_REQUEST_SECONDS = 3.0
 # A longer answer counts as several requests: writing a file takes longer
 # than a Thought and a read_file on any model.

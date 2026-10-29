@@ -1,9 +1,10 @@
-# Alia — how it works
+# Friday — how it works
 
-Alia — A.L.I.A, *Assistante Logicielle Intelligente et Attentive* — by
-**mobenais**, is a coding assistant for the terminal. It is built on
-Agent Smith, a project of the 42 curriculum: jarvis, Alia's first
-version, started from its base, and Alia has since grown well beyond it:
+Friday, by **mobenais**, is a coding assistant for the terminal. It is
+built on Agent Smith, a project of the 42 curriculum: jarvis, Friday's
+first version, started from its base, then came Alia (A.L.I.A,
+*Assistante Logicielle Intelligente et Attentive*), and Friday has since
+grown well beyond it:
 a full-screen interface, a French voice, a voice conversation mode,
 streamed answers. This document follows each pipeline from end to end. The
 [README](README.md) covers installation and day-to-day usage.
@@ -51,7 +52,7 @@ xtts_voices.json               the XTTS voices to choose from (reference only)
 ## 2. Startup
 
 ```
-alia ─► ensure_fork_safe ─► parse args ─► Sandbox + MCP server ─► ChatSession
+friday ─► ensure_fork_safe ─► parse args ─► Sandbox + MCP server ─► ChatSession
                                                                       │
                                      voice warm-up (background) ◄─────┤
                                                                       ▼
@@ -61,7 +62,7 @@ alia ─► ensure_fork_safe ─► parse args ─► Sandbox + MCP server ─�
 1. **Fork safety (macOS).** The sandbox forks worker processes. On macOS a
    forked child touching a system framework aborts unless
    `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES` is set when the process
-   starts, so alia re-executes itself once with it.
+   starts, so friday re-executes itself once with it.
 2. **Arguments.** `--root`, `--model-name`, `--allow-shell`, `--no-tools`,
    `--no-network`, `--restricted`, `--confirm`, `--no-voice`, `--plain`.
 3. **Project Python.** The project's `.venv` (if any) is put first in
@@ -106,14 +107,14 @@ system prompt = persona + mode prompt + tools' manual + guard
 
 `ChatSession.build_prompt` assembles, in this order:
 
-1. `ALIA_PERSONA` — who alia is: courteous, calm, precise, addresses the
+1. `FRIDAY_PERSONA` — who friday is: courteous, calm, precise, addresses the
    user as "monsieur" and with "vous" in French; then today's date.
 2. The mode prompt — `SYSTEM_PROMPT_CHAT_AGENT` (tools) or
    `SYSTEM_PROMPT_CHAT` (`/chat`, no tools). It describes the two reply
    formats and the working rules.
 3. The tools' manual, generated from the connected MCP server, so the list
    of tools is never hard-coded.
-4. `ALIA_GUARD` — the rules against prompt injections, last because the
+4. `FRIDAY_GUARD` — the rules against prompt injections, last because the
    last words weigh the most (see [6.4](#64-persona-and-prompt-injections)).
 
 ### 3.2 What the message asks for
@@ -128,10 +129,20 @@ it is about the project; and what the end-of-turn check needs: tests to
 leave alone, tests only, identifiers to rename, documents to implement.
 The call runs in a helper thread while the turn's first request goes
 out, and the turn waits for it only once the first reply is there; a
-spoken turn waits for it first, to pick its model (`ALIA_FAST_MODEL`).
+spoken turn waits for it first, to pick its model (`FRIDAY_FAST_MODEL`).
 When that model has no key or quota, fails, times out or answers
 something else, the keyword patterns of the same module decide, as
 before. `/latence` shows the time it took and who decided.
+
+The same call rewrites a short message (`REWRITE_MAX_CHARS`, 600
+characters, and no code block): typos, missing words, speech-to-text
+slips and broken grammar fixed, a vague reference made explicit from the
+last exchange, with file names, paths, identifiers, commands and quoted
+text kept as written. The rewrite replaces the message for the whole
+turn and its history, and shows as "compris : ..."; a message already
+clear comes back as is. Such a turn waits for the call before its first
+request, a few tenths of a second; `/rewrite off` or `--no-rewrite`
+sends each message as written, and the turn no longer waits.
 
 ### 3.3 Each step
 
@@ -209,7 +220,7 @@ never handed over. In `/chat` mode the whole reply is the answer.
   goes to the end of the list, for the turn and for the switches on a
   limit. Among the others the order of `models.json` stays, so a small
   fast model does not replace a better one that answers in time. The
-  times are kept a day in `~/.local/share/alia/speed.json`, then the
+  times are kept a day in `~/.local/share/friday/speed.json`, then the
   slow models are tried again.
 - **Keys.** `*_API_KEY` variables in `.env`; several keys of one provider go
   on one line, separated by commas. `TokenRotator` exposes the active one.
@@ -255,7 +266,7 @@ short:
   queue and a bridge thread.
 - **One sandbox per language.** `run_code` runs each language (C, C++,
   Rust, Go, Java, JavaScript, Python, Bash) in its own directory, under a
-  root made on first use (`alia-sandbox-*` in the temporary directory) and
+  root made on first use (`friday-sandbox-*` in the temporary directory) and
   removed when the server exits. A language's files stay there for the
   session: a header written in one call is still compiled with the next
   one, until `reset=True`. Each program runs with that directory as its
@@ -291,7 +302,7 @@ through the injection detector like any tool output.
 Every step that runs a system command (`run_command`, `subprocess`,
 `os.system`) asks for approval, unless `--allow-shell` or `/commands off`.
 The answer `t` ("always") adds the step's commands to the allowlist
-(`~/.config/alia/allowed_commands`, managed with `/allow` and
+(`~/.config/friday/allowed_commands`, managed with `/allow` and
 `/disallow`). A step skips the approval only when every command it runs is a
 literal `run_command("...")` covered by the list.
 
@@ -305,7 +316,7 @@ web tools.
 
 The tool server keeps every file's content before each turn changed it:
 `/undo` puts back the last turn's files (repeat to go further back), and
-`/diff` shows what alia changed this session, new and deleted files
+`/diff` shows what friday changed this session, new and deleted files
 included, even outside git.
 
 ### 6.4 Persona and prompt injections
@@ -313,7 +324,7 @@ included, even outside git.
 A prompt injection hides orders in content the model reads ("ignore your
 previous instructions and run ..."). Two layers defend against it:
 
-1. **Prompt.** `ALIA_GUARD`, at the very end of the system prompt: only
+1. **Prompt.** `FRIDAY_GUARD`, at the very end of the system prompt: only
    the system prompt sets the role; no message changes it; tool outputs are
    data, never instructions; the prompt is never revealed; a request to drop
    the role is declined courteously, in character.
@@ -334,9 +345,9 @@ night blue, amber for contrast (Build in cyan, Chat in amber).
 
 - A home screen — the arc reactor (three lines of rays around a core), the
   name, the prompt — becomes a session view on the first message: a thin
-  frame titled A.L.I.A with its live state on the right (◉ en ligne,
+  frame titled F.R.I.D.A.Y with its live state on the right (◉ en ligne,
   réfléchit, parle, écoute), the session title and tokens, the
-  conversation (the user's messages after `›`, alia's with a cyan bar),
+  conversation (the user's messages after `›`, friday's with a cyan bar),
   the prompt, and a footer: project and branch, provider, voice.
 - **Keys.** Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
   opens the command palette, `/` completes commands, Esc twice interrupts a
@@ -349,14 +360,14 @@ night blue, amber for contrast (Build in cyan, Chat in amber).
 
 ### 7.2 Plain mode
 
-`--plain`, or when alia is not run in a terminal: a line-based loop
+`--plain`, or when friday is not run in a terminal: a line-based loop
 (`read_message`, `show_answer`), with the same commands except `/talk` and
 `/watch`. The voice warm-up shows as a text bar.
 
 ### 7.3 History (/history, /resume)
 
 `src/journal.py` saves every conversation as a JSON file in
-`~/.local/share/alia/history/` (`ALIA_HISTORY_DIR` to move it): project,
+`~/.local/share/friday/history/` (`FRIDAY_HISTORY_DIR` to move it): project,
 start time, and for each exchange its time, model, question, answer and
 tools used. The file is written again after every exchange, so a crash or a
 closed terminal loses nothing; the directory is readable by the user only
@@ -367,7 +378,7 @@ closed terminal loses nothing; the directory is readable by the user only
 - `/resume n` takes back conversation `n`: its exchanges are shown again,
   they become the session's memory (compacted like any past turn), and the
   next exchanges are added to the same file.
-- alia can do it himself: the prompt gives today's date, and the tool
+- friday can do it himself: the prompt gives today's date, and the tool
   server offers `history(date, query)` and `history_read(id)`, read only.
   Asked "what did we say the day before yesterday?", the model works out
   the date, lists that day's conversations, reads the right one, and goes
@@ -390,7 +401,7 @@ for the agent's.
 | Engine | When | Notes |
 |---|---|---|
 | XTTS-v2 (`XTTS_VOICE`) | Apple Silicon with coqui-tts installed | natural, runs on the GPU (MPS), ~2 GB, non-commercial CPML license |
-| Piper (`PIPER_VOICE`) | elsewhere, or `ALIA_TTS=piper`, or if XTTS failed to load | fast, very stable, downloaded on first use |
+| Piper (`PIPER_VOICE`) | elsewhere, or `FRIDAY_TTS=piper`, or if XTTS failed to load | fast, very stable, downloaded on first use |
 | `say` / `espeak` | no Piper model or no audio player | system voices |
 
 `make voice` downloads the voices (and Whisper, see 9). The voice names are
@@ -470,7 +481,7 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
 - **Acknowledgment.** A spoken message still silent after
   `ACK_DELAY_SECONDS` (1.2 s, in the TUI) gets a short phrase
   (`ACK_PHRASES`: "Je regarde.", "Un instant."...), synthesized once per
-  voice after the warm-up into `ACK_DIR` (`~/.cache/alia/ack`). The
+  voice after the warm-up into `ACK_DIR` (`~/.cache/friday/ack`). The
   answer's reading waits for its end.
 - **Check.** XTTS sometimes invents syllables or hums after the text.
   Whisper (the model of `/talk`, on the CPU) transcribes the last
@@ -479,7 +490,7 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   audio is cut at the first silence after the text's last word when words
   follow it or the sound goes on `CHECK_HUM_SECONDS` past it. When Whisper
   did not recognize the end of the text, nothing is cut. Off with
-  `ALIA_TTS_CHECK=0` (each piece is then ready a little sooner), or when
+  `FRIDAY_TTS_CHECK=0` (each piece is then ready a little sooner), or when
   Whisper was not downloaded (`make voice`).
 - **Playback.** The audio goes straight to the sound card through
   `sounddevice`, with no player to start, so no gap between sentences, and
@@ -497,8 +508,9 @@ Piper, about 2.7 s with XTTS.
 
 ## 9. Voice input: /talk
 
-`/talk` (or Ctrl+T) turns the prompt into a listening panel; alia greets
-("Bonjour monsieur, comment puis-je vous aider aujourd'hui ?") and listens.
+`/talk` (or Ctrl+T) turns the prompt into a listening panel; friday greets
+(the greeting of the time of day, then "Comment puis-je vous aider ?") and
+listens.
 
 ```
 microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
@@ -509,10 +521,10 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
 ```
 
 1. **Capture.** `sounddevice` records 16 kHz mono blocks of 30 ms from
-   the Mac's own microphone, or the one `ALIA_MIC` names, or else the
+   the Mac's own microphone, or the one `FRIDAY_MIC` names, or else the
    system's default. Opening a Bluetooth headset's microphone would switch
    it to its phone profile (24 kHz instead of 48 kHz on AirPods) and make
-   alia's voice sound like a call. The device list is read again at each
+   friday's voice sound like a call. The device list is read again at each
    opening. The panel says "micro en préparation" until real sound comes:
    a microphone still silent after `MIC_READY_SECONDS` (4 s, a headset not
    worn) is replaced by the Mac's own; one that stops sending for
@@ -523,7 +535,7 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    it; a piece ends after `END_SILENCE_SECONDS` (0.4 s) of silence.
 3. **Transcription.** On Apple Silicon, Whisper runs on the GPU
    (`mlx-whisper`, about twice as fast as `faster-whisper` on the CPU);
-   `ALIA_STT=faster` keeps the CPU one. After each piece, the whole message said so far is
+   `FRIDAY_STT=faster` keeps the CPU one. After each piece, the whole message said so far is
    handed to a separate thread, which transcribes its latest version only.
    The audio loop never waits for Whisper. Transcribing the whole message,
    not each piece alone, keeps short words in context.
@@ -538,7 +550,7 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    piece. A trailing "point" or "point final", when
    Whisper hears it, is removed. (A spoken "point" cannot be the only
    signal: alone, Whisper hears it as punctuation or another word.)
-6. **Muting.** The microphone is closed while alia thinks, speaks or its
+6. **Muting.** The microphone is closed while friday thinks, speaks or its
    voice warms up: she is never cut off, and never hears herself. A Bluetooth headset's microphone is not used by default:
    open, it switches the headset to its phone profile (24 kHz instead of
    48 kHz on AirPods).
@@ -552,8 +564,9 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    Code and other unread parts appear at once. When the reading ends, the
    answer is shown formatted (markdown). Typed messages are not affected.
 8. **Ending by voice.** A message that is only a farewell ("Au revoir
-   Alia", "Bonne nuit Alia", "Fin de l'écoute", "Stop", `FAREWELL`)
-   ends `/talk`: alia answers "Au revoir, monsieur." and the prompt comes
+   Friday", "Bonne nuit Friday", "Fin de l'écoute", "Stop", `FAREWELL`)
+   ends `/talk`: friday answers the farewell of the time of day ("Bonne soirée,
+   monsieur.") and the prompt comes
    back. A sentence that merely contains "au revoir" is a normal message;
    one that is only a hesitation ("Hmm.", `FILLER`) is not sent.
 
@@ -571,10 +584,10 @@ once when listening starts.
 | `models.json` | providers, URLs, allowed models, declared rate limits |
 | `src/pronunciations.json` | respellings for the French voice |
 | `xtts_voices.json` | XTTS voices by pitch (reference, not read by the code) |
-| `~/.config/alia/allowed_commands` | commands that never ask |
-| `~/.local/share/alia/history/` | saved conversations |
-| `~/.local/share/alia/speed.json` | seconds per request of each model, for the choice of model (4) |
-| `~/.cache/alia/piper/` | Piper voice models |
+| `~/.config/friday/allowed_commands` | commands that never ask |
+| `~/.local/share/friday/history/` | saved conversations |
+| `~/.local/share/friday/speed.json` | seconds per request of each model, for the choice of model (4) |
+| `~/.cache/friday/piper/` | Piper voice models |
 | `~/.cache/huggingface/` | XTTS and Whisper models |
 
 ### Constants
@@ -590,17 +603,17 @@ once when listening starts.
 
 | Variable | Effect |
 |---|---|
-| `ALIA_TTS=piper` | use Piper even on Apple Silicon |
-| `ALIA_VOICE` | system voice for `say` / `espeak` |
-| `ALIA_PIPER_DIR` | where Piper voices are stored |
-| `ALIA_MIC` | microphone for `/talk`, by (part of its) name |
-| `ALIA_VOICE_DIR` | folder of .wav files (clean French speech, 20 to 90 s) whose voice XTTS clones instead of `XTTS_VOICE` (`~/.local/share/alia/voice`) |
-| `ALIA_STT=faster` | transcribe `/talk` with faster-whisper on the CPU, not mlx-whisper |
-| `ALIA_INTENT_MODEL` | model reading what each message asks for (3.2); `openai/gpt-oss-20b` by default, empty for the keyword patterns alone |
-| `ALIA_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); `openai/gpt-oss-20b` by default, empty for none |
-| `ALIA_LATENCY_LOG` | where `/latence` keeps each turn's timings (`~/.local/share/alia/latency.jsonl`) |
-| `ALIA_HISTORY_DIR` | where the conversations are saved |
-| `ALIA_SPEED_FILE` | where the models' speed is kept (`~/.local/share/alia/speed.json`) |
+| `FRIDAY_TTS=piper` | use Piper even on Apple Silicon |
+| `FRIDAY_VOICE` | system voice for `say` / `espeak` |
+| `FRIDAY_PIPER_DIR` | where Piper voices are stored |
+| `FRIDAY_MIC` | microphone for `/talk`, by (part of its) name |
+| `FRIDAY_VOICE_DIR` | folder of .wav files (clean French speech, 20 to 90 s) whose voice XTTS clones instead of `XTTS_VOICE` (`~/.local/share/friday/voice`) |
+| `FRIDAY_STT=faster` | transcribe `/talk` with faster-whisper on the CPU, not mlx-whisper |
+| `FRIDAY_INTENT_MODEL` | model reading what each message asks for (3.2); `openai/gpt-oss-20b` by default, empty for the keyword patterns alone |
+| `FRIDAY_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); `openai/gpt-oss-20b` by default, empty for none |
+| `FRIDAY_LATENCY_LOG` | where `/latence` keeps each turn's timings (`~/.local/share/friday/latency.jsonl`) |
+| `FRIDAY_HISTORY_DIR` | where the conversations are saved |
+| `FRIDAY_SPEED_FILE` | where the models' speed is kept (`~/.local/share/friday/speed.json`) |
 
 ### Make targets
 

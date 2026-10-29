@@ -18,8 +18,8 @@ from collections import deque
 from pathlib import Path
 
 LOG_FILE = Path(os.environ.get(
-    "ALIA_LATENCY_LOG",
-    Path.home() / ".local" / "share" / "alia" / "latency.jsonl"))
+    "FRIDAY_LATENCY_LOG",
+    Path.home() / ".local" / "share" / "friday" / "latency.jsonl"))
 KEPT = 10
 # The steps, in their usual order, with their label in /latence.
 STEPS = (("sent", "envoi"), ("intent", "intention"),
