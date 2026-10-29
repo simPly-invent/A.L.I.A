@@ -15,6 +15,7 @@ from .registry import (
     spec_for_model,
 )
 from .rotator import TokenRotator
+from .speed import SpeedTracker
 from .usage import UsageTracker
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "LLMProvider",
     "OpenAICompatibleProvider",
     "ProviderSpec",
+    "SpeedTracker",
     "TokenRotator",
     "UsageTracker",
     "default_model",

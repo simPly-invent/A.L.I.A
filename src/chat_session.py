@@ -12,6 +12,7 @@ from __future__ import annotations
 import itertools
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -45,6 +46,7 @@ from schemas.tools.limits import (
     CHARS_PER_TOKEN,
     CHECK_REQUEST_CHARS,
     EXIT_MARGIN_SECONDS,
+    INTERRUPT_POLL_SECONDS,
 )
 from schemas.tools.tools_agent import (
     NO_FALLBACK,
@@ -58,7 +60,6 @@ from .agent_loop import (
     AgentLoop,
     compact_manual,
     format_observation,
-    interruptible,
     truncate_history,
 )
 from .command_allowlist import (
@@ -418,7 +419,9 @@ class ChatSession(AgentLoop):
         self.intent = Intent(kind="chat")
         # The user's likely next request, from the last answer's Next: line.
         self.suggestion = ""
-        self.preferred_model = conf.model_name
+        # The model chosen with --model-name or /model; None: the first
+        # model of the list that answers, the slow ones last.
+        self.preferred_model: str | None = None
         self.history: list[dict] = []
         self.session_in = self.session_out = 0
         manual = INTERNAL_TOOL_LINE.sub("", conf.sandbox.get_manual() or "")
@@ -584,20 +587,41 @@ class ChatSession(AgentLoop):
         result = self.conf.sandbox.execute("print(undo())")
         return result.error or (result.stdout or "").strip()
 
-    def read_intent(self, text: str) -> Intent:
-        """What `text` asks for, read by the intent model with the last
-        exchange for context; the keyword patterns when it cannot answer.
-        """
+    def read_intent(self, text: str) -> Callable[[], Intent]:
+        """Start reading what `text` asks for, in a helper thread, so that
+        the turn's first request goes out meanwhile; the call returned
+        waits for it. The intent model reads it with the last exchange for
+        context, the keyword patterns when it cannot answer."""
         model = intent_model(self.available_models())
-        if model is not None:
-            context = self.history[-2:]
-            intent, used_in, used_out = interruptible(
-                lambda: ask_intent(model, text, context))
-            self.session_in += used_in
-            self.session_out += used_out
-            if intent is not None:
-                return intent
-        return pattern_intent(text)
+        context = self.history[-2:]
+        outcome: dict[str, Intent] = {}
+        tokens = [0, 0]
+
+        def target() -> None:
+            intent = None
+            try:
+                if model is not None:
+                    intent, tokens[0], tokens[1] = ask_intent(model, text,
+                                                              context)
+            except Exception:  # noqa: BLE001  (the patterns decide)
+                intent = None
+            intent = intent or pattern_intent(text)
+            latency.mark("intent")
+            latency.note("intent", f"{intent.kind} ({intent.source})")
+            outcome["intent"] = intent
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+
+        def wait() -> Intent:
+            # In short slices: Esc Esc lands between two of them.
+            while thread.is_alive():
+                thread.join(INTERRUPT_POLL_SECONDS)
+            self.session_in += tokens[0]
+            self.session_out += tokens[1]
+            return outcome["intent"]
+
+        return wait
 
     def start_turn(self, text: str) -> None:
         """Reset the per-turn state of the loop: deadline, fallbacks."""
@@ -606,15 +630,14 @@ class ChatSession(AgentLoop):
                             if limit is not None else float("inf"))
         # The chosen model, or else the first one still answering: models
         # that hit their limit stay out of the list until it resets.
-        available = self.available_models()
-        model = (self.preferred_model
-                 if self.preferred_model in available or not available
-                 else available[0])
+        available = self.speed.rank(self.available_models())
+        model = (self.preferred_model if self.preferred_model is not None
+                 and (self.preferred_model in available or not available)
+                 else available[0] if available else self.conf.model_name)
         fast = os.environ.get(FAST_MODEL_ENV, FAST_MODEL)
         if self.spoken and fast in available and self.intent.general:
             model = fast
         latency.note("model", model)
-        latency.note("intent", f"{self.intent.kind} ({self.intent.source})")
         if self.conf.model_name != model:
             self.switch_model(model)
             self.rotator.reset_key(self.conf.llm.api_key_env)
@@ -651,14 +674,18 @@ class ChatSession(AgentLoop):
         """
         self.spoken = spoken
         start = time.monotonic()
-        # Only the agent's turns and the spoken ones need it.
-        try:
-            self.intent = (self.read_intent(text)
-                           if self.use_tools or spoken
-                           else Intent(kind="chat"))
-        except KeyboardInterrupt:
-            return "[turn interrupted]"
-        latency.mark("intent")
+        # Only the agent's turns and the spoken ones need it. A spoken turn
+        # waits for it, to pick its model; an agent turn needs it once the
+        # first reply is there.
+        self.intent = Intent(kind="chat")
+        waiting = (self.read_intent(text) if self.use_tools or spoken
+                   else None)
+        if spoken and waiting is not None:
+            try:
+                self.intent = waiting()
+            except KeyboardInterrupt:
+                return "[turn interrupted]"
+            waiting = None
         self.start_turn(text)
         messages: list[dict] = [{"role": "user", "content": text}]
         actions: list[str] = []
@@ -699,6 +726,12 @@ class ChatSession(AgentLoop):
                     step, messages, start, used_in, used_out)
                 used_in += step_in
                 used_out += step_out
+                if waiting is not None:
+                    self.intent = waiting()
+                    waiting = None
+                    review_only = (self.turn_check is not None
+                                   and self.intent.read_only)
+                    self.read_only = review_only
                 answer = self.reply_to_user(result.text)
                 observation = ""
                 demo = (demo_code(result.text, self.tool_names)

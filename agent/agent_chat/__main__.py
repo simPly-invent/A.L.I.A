@@ -372,6 +372,7 @@ def main() -> None:
         )
         session = ChatSession(conf, args.root, use_tools=not args.no_tools)
         session.journal = journal.Journal(args.root)
+        session.preferred_model = args.model_name
         session.confirm_steps = args.confirm
         session.confirm_commands = not args.allow_shell
         session.voice = not args.no_voice

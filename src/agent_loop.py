@@ -10,7 +10,13 @@ from typing import TypeVar
 
 import httpx
 
-from llm import TokenRotator, UsageTracker, make_llm, spec_for_model
+from llm import (
+    SpeedTracker,
+    TokenRotator,
+    UsageTracker,
+    make_llm,
+    spec_for_model,
+)
 from llm.registry import has_key
 from schemas import (
     STOP_SEQUENCES,
@@ -290,6 +296,8 @@ class AgentLoop:
         # Last x-ratelimit-* headers per key: {kind: (remaining, reset_at)}
         self.quotas: dict[str, dict[str, tuple[int, float | None]]] = {}
         self.usage = UsageTracker(MODEL_RATE_LIMITS)
+        # Seconds per request of each model: the slow ones come last.
+        self.speed = SpeedTracker()
         # For /bench: 429s per model, and the models that gave up with
         # their last status, until one of them answers again.
         self.rate_limits: dict[str, int] = {}
@@ -377,8 +385,8 @@ class AgentLoop:
             self.paused = True
             show_pause(PAUSE_BEFORE_ABORT_SECONDS)
             pause(PAUSE_BEFORE_ABORT_SECONDS)
-            self.fallback_models = (self.available_models()
-                                    or list(AUTHORIZED_LLM))
+            self.fallback_models = self.speed.rank(
+                self.available_models() or list(AUTHORIZED_LLM))
         if not self.fallback_models:
             raise NoModelAvailableError(self.exhausted)
         self.switch_model(self.fallback_models.pop(0))
@@ -503,6 +511,8 @@ class AgentLoop:
                     empty += 1
                     retries += 1
                     continue
+                self.speed.record(self.conf.model_name, elapsed_ms / 1000,
+                                  result.output_tokens)
                 self.handover = False
                 self.paused = False
                 self.rotator.settle(self.conf.llm.api_key_env)

@@ -1,10 +1,11 @@
 # Alia — how it works
 
 Alia — A.L.I.A, *Assistante Logicielle Intelligente et Attentive* — by
-**mobenais**, is a coding assistant for the terminal. It started as jarvis,
-a project of the 42 curriculum and has since grown well beyond it: a
-full-screen interface, a French voice, a voice conversation mode, streamed
-answers. This document follows each pipeline from end to end. The
+**mobenais**, is a coding assistant for the terminal. It is built on
+Agent Smith, a project of the 42 curriculum: jarvis, Alia's first
+version, started from its base, and Alia has since grown well beyond it:
+a full-screen interface, a French voice, a voice conversation mode,
+streamed answers. This document follows each pipeline from end to end. The
 [README](README.md) covers installation and day-to-day usage.
 
 ## Contents
@@ -125,6 +126,9 @@ to. It answers in JSON: the kind of request, `chat`, `explain` (explain or
 search), `run` (tests, a command, no file to change) or `change`; whether
 it is about the project; and what the end-of-turn check needs: tests to
 leave alone, tests only, identifiers to rename, documents to implement.
+The call runs in a helper thread while the turn's first request goes
+out, and the turn waits for it only once the first reply is there; a
+spoken turn waits for it first, to pick its model (`ALIA_FAST_MODEL`).
 When that model has no key or quota, fails, times out or answers
 something else, the keyword patterns of the same module decide, as
 before. `/latence` shows the time it took and who decided.
@@ -197,6 +201,16 @@ never handed over. In `/chat` mode the whole reply is the answer.
   OpenAI-compatible URL and the allowed models (NVIDIA, Ollama, Groq,
   Gemini, Mistral, OpenRouter). `llm/registry.py` maps a model to its
   provider, key variable and extra payload.
+- **Which model.** Unless one was chosen (`--model-name`, `/model`),
+  each turn starts on the first model of `models.json` that has a key
+  and quota, the slow ones last: `llm/speed.py` times every request
+  that succeeds (an average per model, a long answer counting as
+  several requests), and a model over `SLOW_REQUEST_SECONDS` (3 s)
+  goes to the end of the list, for the turn and for the switches on a
+  limit. Among the others the order of `models.json` stays, so a small
+  fast model does not replace a better one that answers in time. The
+  times are kept a day in `~/.local/share/alia/speed.json`, then the
+  slow models are tried again.
 - **Keys.** `*_API_KEY` variables in `.env`; several keys of one provider go
   on one line, separated by commas. `TokenRotator` exposes the active one.
 - **Rate limits.** `UsageTracker` counts requests and tokens per (key,
@@ -559,6 +573,7 @@ once when listening starts.
 | `xtts_voices.json` | XTTS voices by pitch (reference, not read by the code) |
 | `~/.config/alia/allowed_commands` | commands that never ask |
 | `~/.local/share/alia/history/` | saved conversations |
+| `~/.local/share/alia/speed.json` | seconds per request of each model, for the choice of model (4) |
 | `~/.cache/alia/piper/` | Piper voice models |
 | `~/.cache/huggingface/` | XTTS and Whisper models |
 
@@ -585,6 +600,7 @@ once when listening starts.
 | `ALIA_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); `openai/gpt-oss-20b` by default, empty for none |
 | `ALIA_LATENCY_LOG` | where `/latence` keeps each turn's timings (`~/.local/share/alia/latency.jsonl`) |
 | `ALIA_HISTORY_DIR` | where the conversations are saved |
+| `ALIA_SPEED_FILE` | where the models' speed is kept (`~/.local/share/alia/speed.json`) |
 
 ### Make targets
 
