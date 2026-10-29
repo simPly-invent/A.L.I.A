@@ -1,6 +1,7 @@
 *Alia — A.L.I.A, Assistante Logicielle Intelligente et Attentive — by
-mobenais. It started as jarvis, a project of the 42 curriculum, and has
-since grown well beyond it.*
+mobenais. It is built on Agent Smith, a project of the 42 curriculum:
+jarvis, Alia's first version, started from its base, and Alia has since
+grown well beyond it.*
 
 # Alia
 
@@ -238,7 +239,8 @@ functions and the generated manual (`get_manual()`) automatically.
 
 alia is maintained by **mobenais**. The sandbox (`src/sandbox/`), the MCP
 client and the first version of the tool server were written by **bclairot**
-when the project, then named jarvis, was a two-person 42 project.
+for Agent Smith, the two-person 42 project Alia is built on (its first
+version, jarvis, started from that base).
 
 ### AI usage
 
