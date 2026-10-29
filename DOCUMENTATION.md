@@ -30,6 +30,7 @@ agent/agent_chat/__main__.py   entry point, CLI arguments, plain line mode
 agent/agent_chat/tui.py        full-screen Textual interface
 src/chat_session.py            one conversation: turns, guards, end-of-turn check
 src/agent_loop.py              model calls, key rotation, fallbacks, budgets
+src/intent.py                  what a message asks for: read, run, change...
 src/turn_check.py              compares the answer with what really happened
 src/journal.py                 conversation history (/history, /resume)
 src/command_allowlist.py       commands that never ask for approval
@@ -114,7 +115,21 @@ system prompt = persona + mode prompt + tools' manual + guard
 4. `ALIA_GUARD` — the rules against prompt injections, last because the
    last words weigh the most (see [6.4](#64-persona-and-prompt-injections)).
 
-### 3.2 Each step
+### 3.2 What the message asks for
+
+Before the first step, `src/intent.py` reads the message: one short call
+to a fast model (`INTENT_MODEL`, `openai/gpt-oss-20b`, about 0.3 s on
+Groq), given the last exchange so that "oui, vas-y" means what it agrees
+to. It answers in JSON: the kind of request, `chat`, `explain` (explain or
+"how to", without asking for it to be done), `read` (check, judge,
+search), `run` (tests, a command, no file to change) or `change`; whether
+it is about the project; and what the end-of-turn check needs: tests to
+leave alone, tests only, identifiers to rename, documents to implement.
+When that model has no key or quota, fails, times out or answers
+something else, the keyword patterns of the same module decide, as
+before. `/latence` shows the time it took and who decided.
+
+### 3.3 Each step
 
 1. **Call.** `ask_model` sends the request; generation stops on
    `<end_code>` so that the model cannot invent an Observation.
@@ -127,9 +142,8 @@ system prompt = persona + mode prompt + tools' manual + guard
    the answer. Sent again unchanged, it runs: a real computation is still
    possible.
    **Read-only turns.** A request that only asks to check, judge, search or
-   explain (`asks_read_only`: "vérifie ce fichier", "qu'en penses-tu ?",
-   "cherche sur internet", "explique", "c'est quoi", "comment ... ?", with
-   no change or work verb such as "corrige", "fais", "ajoute", "documente")
+   explain (`explain` or `read` in 3.2: "vérifie ce fichier", "qu'en
+   penses-tu ?", "cherche sur internet", "c'est quoi", "comment ... ?")
    may only read, without the sandbox (5.): a step that would write, edit
    or delete a file, or run a command, code or an install (`acts`), is sent
    back unrun, and the turn stops at the third. Its stall warning says to answer with what
@@ -150,14 +164,13 @@ system prompt = persona + mode prompt + tools' manual + guard
 7. **Next step.** The Observation is sent back, labelled as tool output
    (data, not instructions), and the loop goes on.
 
-### 3.3 End of the turn
+### 3.4 End of the turn
 
 - **Which answers are checked.** Only a turn that **acted** — wrote, edited
   or deleted a file, ran a command or a program, installed a package — gets
   its answer checked. Reading files or searching the web does not count.
 - **Facts first.** `TurnCheck` compares the answer with the project: a
-  request asking for a change (an action verb, but not in a "how to"
-  question such as "comment la corriger ?") must change a file; files
+  request asking for a change (`change` in 3.2) must change a file; files
   that are empty, files the request said to leave alone,
   leftover names after a rename, diffs quoted but not in the files, failing
   tests. Each problem goes back to the model.
@@ -169,7 +182,7 @@ system prompt = persona + mode prompt + tools' manual + guard
 - **Suggestion.** The answer's last line, `Next: ...`, becomes the prompt's
   suggestion (`→` in the TUI, `>` in plain mode).
 
-### 3.4 Streaming the answer
+### 3.5 Streaming the answer
 
 When the turn has not acted (its answer will not be checked), the model's
 reply is streamed. `AnswerStream` reads it as it arrives: once an `Answer:`
@@ -198,7 +211,7 @@ never handed over. In `/chat` mode the whole reply is the answer.
   - On a model switch, a handover note summarizes the turn so far.
   - 413 (request too large): the history is shrunk and the request sent
     again.
-- **Streaming.** When a turn streams (3.4), `OpenAICompatibleProvider` sends
+- **Streaming.** When a turn streams (3.5), `OpenAICompatibleProvider` sends
   `"stream": true` and hands each piece of text to `on_delta`, after `None`
   at the start of each attempt. Some providers report no token usage in
   streams: it is then estimated from the characters.
@@ -237,7 +250,7 @@ short:
   JVM, V8 and Go, which reserve a lot up front), default run time, file
   size.
 - **No sandbox for a read-only turn.** A turn that only checks, searches
-  or explains (`asks_read_only`, 3.2) runs no code: `Sandbox.read_directly`
+  or explains (3.2) runs no code: `Sandbox.read_directly`
   (`src/sandbox/direct.py`) accepts a step only made of reading-tool calls
   with literal arguments (`print(read_file("main.py"))`, `page =
   fetch_url(...)`, `print(page)`), checks it whole, and makes the calls on
@@ -568,6 +581,7 @@ once when listening starts.
 | `ALIA_MIC` | microphone for `/talk`, by (part of its) name |
 | `ALIA_VOICE_DIR` | folder of .wav files (clean French speech, 20 to 90 s) whose voice XTTS clones instead of `XTTS_VOICE` (`~/.local/share/alia/voice`) |
 | `ALIA_STT=faster` | transcribe `/talk` with faster-whisper on the CPU, not mlx-whisper |
+| `ALIA_INTENT_MODEL` | model reading what each message asks for (3.2); `openai/gpt-oss-20b` by default, empty for the keyword patterns alone |
 | `ALIA_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); `openai/gpt-oss-20b` by default, empty for none |
 | `ALIA_LATENCY_LOG` | where `/latence` keeps each turn's timings (`~/.local/share/alia/latency.jsonl`) |
 | `ALIA_HISTORY_DIR` | where the conversations are saved |

@@ -22,7 +22,8 @@ LOG_FILE = Path(os.environ.get(
     Path.home() / ".local" / "share" / "alia" / "latency.jsonl"))
 KEPT = 10
 # The steps, in their usual order, with their label in /latence.
-STEPS = (("sent", "envoi"), ("first_word", "1er mot"),
+STEPS = (("sent", "envoi"), ("intent", "intention"),
+         ("first_word", "1er mot"),
          ("ack", "accuse"), ("first_sound", "1er son"),
          ("done", "fin du tour"))
 
@@ -63,6 +64,7 @@ def save(turn: dict) -> None:
             log.write(json.dumps({
                 "when": round(turn["when"]), "spoken": turn["spoken"],
                 "model": turn.get("model", ""),
+                "intent": turn.get("intent", ""),
                 **{step: round(seconds, 3)
                    for step, seconds in turn["marks"].items()}}) + "\n")
     except OSError:
@@ -83,5 +85,5 @@ def report() -> str:
         cells = "".join(f"{marks[step]:12.2f}" if step in marks
                         else f"{'-':>12}" for step, _ in STEPS)
         lines.append(f"{'oral' if turn['spoken'] else 'ecrit':7}{cells}"
-                     f"  {turn.get('model', '')}")
+                     f"  {turn.get('model', '')} {turn.get('intent', '')}")
     return "\n".join(lines)

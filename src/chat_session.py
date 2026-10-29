@@ -58,6 +58,7 @@ from .agent_loop import (
     AgentLoop,
     compact_manual,
     format_observation,
+    interruptible,
     truncate_history,
 )
 from .command_allowlist import (
@@ -69,13 +70,9 @@ from .command_allowlist import (
 )
 from . import latency
 from .display_func import show_check, show_step, show_verify
+from .intent import Intent, ask_intent, intent_model, pattern_intent
 from .journal import Journal
-from .turn_check import (
-    TurnCheck,
-    asks_general_question,
-    asks_read_only,
-    failing_tests,
-)
+from .turn_check import TurnCheck, failing_tests
 
 MAX_ACTION_CHARS = 60
 # A spoken question that only asks to explain something general goes to
@@ -417,6 +414,8 @@ class ChatSession(AgentLoop):
         self.spoken = False
         # The turn only reads: its steps run without the sandbox.
         self.read_only = False
+        # What the message being answered asks for (src/intent.py).
+        self.intent = Intent(kind="chat")
         # The user's likely next request, from the last answer's Next: line.
         self.suggestion = ""
         self.preferred_model = conf.model_name
@@ -585,6 +584,21 @@ class ChatSession(AgentLoop):
         result = self.conf.sandbox.execute("print(undo())")
         return result.error or (result.stdout or "").strip()
 
+    def read_intent(self, text: str) -> Intent:
+        """What `text` asks for, read by the intent model with the last
+        exchange for context; the keyword patterns when it cannot answer.
+        """
+        model = intent_model(self.available_models())
+        if model is not None:
+            context = self.history[-2:]
+            intent, used_in, used_out = interruptible(
+                lambda: ask_intent(model, text, context))
+            self.session_in += used_in
+            self.session_out += used_out
+            if intent is not None:
+                return intent
+        return pattern_intent(text)
+
     def start_turn(self, text: str) -> None:
         """Reset the per-turn state of the loop: deadline, fallbacks."""
         limit = self.conf.max_wall_time_seconds
@@ -597,9 +611,10 @@ class ChatSession(AgentLoop):
                  if self.preferred_model in available or not available
                  else available[0])
         fast = os.environ.get(FAST_MODEL_ENV, FAST_MODEL)
-        if self.spoken and fast in available and asks_general_question(text):
+        if self.spoken and fast in available and self.intent.general:
             model = fast
         latency.note("model", model)
+        latency.note("intent", f"{self.intent.kind} ({self.intent.source})")
         if self.conf.model_name != model:
             self.switch_model(model)
             self.rotator.reset_key(self.conf.llm.api_key_env)
@@ -636,6 +651,14 @@ class ChatSession(AgentLoop):
         """
         self.spoken = spoken
         start = time.monotonic()
+        # Only the agent's turns and the spoken ones need it.
+        try:
+            self.intent = (self.read_intent(text)
+                           if self.use_tools or spoken
+                           else Intent(kind="chat"))
+        except KeyboardInterrupt:
+            return "[turn interrupted]"
+        latency.mark("intent")
         self.start_turn(text)
         messages: list[dict] = [{"role": "user", "content": text}]
         actions: list[str] = []
@@ -656,7 +679,7 @@ class ChatSession(AgentLoop):
         broken: dict[str, int] = {}
         # "Vérifie ce fichier", "cherche", "explique": steps may only
         # read, and run without the sandbox (execute).
-        review_only = self.turn_check is not None and asks_read_only(text)
+        review_only = self.turn_check is not None and self.intent.read_only
         self.read_only = review_only
         refused_writes = 0
         try:
@@ -765,8 +788,8 @@ class ChatSession(AgentLoop):
                     claim = answer.lstrip()
                     if claim.startswith(VERIFIED):
                         claim = claim[len(VERIFIED):]
-                    problems = self.turn_check.problems(text, claim,
-                                                        self.run_tests)
+                    problems = self.turn_check.problems(
+                        text, self.intent, claim, self.run_tests)
                     if problems and verify_rounds < CHAT_VERIFY_ROUNDS:
                         verify_rounds += 1
                         steps_since_check = 0
