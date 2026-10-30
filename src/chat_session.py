@@ -25,6 +25,8 @@ from schemas import (
     END_CODE,
     FRIDAY_GUARD,
     FRIDAY_PERSONA,
+    INTENSE_CHECK_MESSAGE,
+    INTENSE_PROMPT,
     SYSTEM_PROMPT_CHAT,
     SYSTEM_PROMPT_CHAT_AGENT,
     AgentLoopConf,
@@ -35,18 +37,13 @@ from schemas import (
     extract_code,
 )
 from schemas.tools.limits import (
-    CHAT_ANSWER_CHARS,
-    CHAT_BROKEN_EDITS,
-    CHAT_HISTORY_CHARS,
-    CHAT_MAX_CHECKS,
-    CHAT_VERIFY_ROUNDS,
-    CHAT_REPEAT_EDITS,
-    CHAT_REPEAT_STEPS,
-    CHAT_STALL_STEPS,
     CHARS_PER_TOKEN,
     CHECK_REQUEST_CHARS,
     EXIT_MARGIN_SECONDS,
+    INTENSE,
     INTERRUPT_POLL_SECONDS,
+    NORMAL,
+    LoopProfile,
 )
 from schemas.tools.tools_agent import (
     NO_FALLBACK,
@@ -199,6 +196,25 @@ REFUSED_MESSAGE = (
     "[The user refused to run this step.{reason} Do not run it again as "
     "is: change your approach, or answer the user to ask what to do.]"
 )
+INTENSE_STALL_MESSAGE = (
+    "\n[{steps} steps without changing any file. If you understand enough, "
+    "write the next file of your plan now; if you are stuck, change your "
+    "approach.]"
+)
+PLAN_REVIEW_MESSAGE = (
+    "\n[intense, step {step}: review your plan. Rewrite the Plan checklist: "
+    "tick what a step proved, add what you found on the way, then take the "
+    "item that matters most.]"
+)
+PLAN_LEFT_MESSAGE = (
+    "[friday: your plan still has {count} item(s) not ticked:\n{items}\n"
+    "Intense mode: do them with code steps, or remove an item from the "
+    "Plan only if the request does not need it, and say why. Then answer "
+    "again.]"
+)
+PLAN_NOTE = "\n\n[your plan so far, pinned by friday]\n{plan}"
+PLAN_ITEM = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+?)\s*$", re.MULTILINE)
+MAX_PLAN_ITEMS = 60
 NEXT_LABEL = "Next"
 MAX_SUGGESTION_CHARS = 100
 # How far from the end of the answer the Next: line is looked for.
@@ -213,13 +229,15 @@ def changes_files(code: str, calls: list[str]) -> bool:
 
 
 def edit_loop(code: str, observation: str, repeats: dict[str, int],
-              broken: dict[str, int]) -> tuple[str, str | None]:
+              broken: dict[str, int],
+              profile: LoopProfile = NORMAL) -> tuple[str, str | None]:
     """Note for a step that edits in circles, and why to stop the turn.
 
     Two loops the step/observation check misses, since every pass changes
     the file and so the observation: the same edit run again, and a file
     that keeps not parsing whatever is patched into it. `repeats` and
-    `broken` are the turn's counts, updated here.
+    `broken` are the turn's counts, updated here; `profile` sets when
+    to warn and when to stop.
     """
     key = " ".join(code.split())
     repeats[key] = repeats.get(key, 0) + 1
@@ -229,13 +247,13 @@ def edit_loop(code: str, observation: str, repeats: dict[str, int],
         broken.pop(path, None)
     for path in failing:
         broken[path] = broken.get(path, 0) + 1
-    if repeats[key] >= CHAT_REPEAT_EDITS:
+    if repeats[key] >= profile.repeat_edits:
         return "", f"the same edit was run {repeats[key]} times"
     note = REPEAT_EDIT_MESSAGE if repeats[key] > 1 else ""
     for path, count in broken.items():
-        if count >= 2 * CHAT_BROKEN_EDITS:
+        if count >= 2 * profile.broken_edits:
             return note, f"{path} still does not parse after {count} edits"
-        if count >= CHAT_BROKEN_EDITS:
+        if count >= profile.broken_edits:
             note += BROKEN_FILE_MESSAGE.format(path=path, count=count)
     return note, None
 
@@ -245,6 +263,19 @@ def step_failed(observation: str) -> bool:
     return ("Traceback (most recent call last)" in observation
             or any(line.startswith("error: ")
                    for line in observation.splitlines()))
+
+
+def read_plan(text: str) -> list[tuple[bool, str]]:
+    """The `- [x] item` / `- [ ] item` checklist written in a reply,
+    outside its code blocks: (ticked, item) per line."""
+    prose = FENCED_BLOCK.sub("", text.replace(END_CODE, ""))
+    return [(mark != " ", item) for mark, item
+            in PLAN_ITEM.findall(prose)][:MAX_PLAN_ITEMS]
+
+
+def format_plan(plan: list[tuple[bool, str]]) -> str:
+    return "\n".join(f"- [{'x' if done else ' '}] {item}"
+                     for done, item in plan)
 
 
 def answer_text(text: str) -> str | None:
@@ -432,6 +463,9 @@ class ChatSession(AgentLoop):
         # The model chosen with --model-name or /model; None: the first
         # model of the list that answers, the slow ones last.
         self.preferred_model: str | None = None
+        # The intense mode's checklist, kept from turn to turn until every
+        # item is ticked (read_plan).
+        self.plan: list[tuple[bool, str]] = []
         self.history: list[dict] = []
         self.session_in = self.session_out = 0
         manual = INTERNAL_TOOL_LINE.sub("", conf.sandbox.get_manual() or "")
@@ -440,6 +474,19 @@ class ChatSession(AgentLoop):
         self.can_undo = all(name in all_tools for name in INTERNAL_TOOLS)
         self.tool_names = [name for name in all_tools
                            if name not in INTERNAL_TOOLS]
+
+    @property
+    def intense(self) -> bool:
+        return self.profile is INTENSE
+
+    def set_intense(self, on: bool) -> None:
+        """Switch between the normal loop and the intense one (/intense):
+        its budgets replace the conversation's."""
+        self.profile = INTENSE if on else NORMAL
+        self.conf.max_input_tokens = self.profile.max_input_tokens
+        self.conf.max_output_tokens = self.profile.max_output_tokens
+        if not on:
+            self.plan = []
 
     def build_prompt(self) -> str:
         """System prompt of the current mode: Friday's persona, the mode's
@@ -451,6 +498,8 @@ class ChatSession(AgentLoop):
                  mode.replace("{root}", str(self.root))]
         if self.use_tools and self.manual:
             parts.append(self.manual)
+        if self.use_tools and self.profile.plan:
+            parts.append(INTENSE_PROMPT)
         if self.spoken:
             parts.append(VOICE_STYLE)
         return "\n".join([*parts, FRIDAY_GUARD])
@@ -459,6 +508,18 @@ class ChatSession(AgentLoop):
                        last_iter: int) -> list[dict]:
         """Compacted past turns, then the current turn truncated."""
         return self.history + truncate_history(messages, last_iter=last_iter)
+
+    def build_view(self, step: int, messages: list[dict],
+                   used_in: int) -> list[dict]:
+        """AgentLoop.build_view(), with the plan pinned to the last message:
+        however much of the turn is cut, the model keeps sight of it."""
+        view = super().build_view(step, messages, used_in)
+        if (self.profile.plan and self.use_tools and self.plan and view
+                and view[-1]["role"] == "user"):
+            note = PLAN_NOTE.format(plan=format_plan(self.plan))
+            view = view[:-1] + [
+                {**view[-1], "content": view[-1]["content"] + note}]
+        return view
 
     def history_tokens(self) -> int:
         """Estimated size of the compacted history, in tokens."""
@@ -470,6 +531,7 @@ class ChatSession(AgentLoop):
         in the history."""
         self.history = []
         self.suggestion = ""
+        self.plan = []
         if self.journal is not None:
             self.journal.new()
 
@@ -529,13 +591,16 @@ class ChatSession(AgentLoop):
         """Run the step, after the user's approval in confirm mode.
 
         A step installing packages, or running a system command while
-        confirm_commands is on, is always approved first.
+        confirm_commands is on, is always approved first, except in a mode
+        that approves everything (/intense).
         """
         extracted = extract_code(text)
         if extracted is None:
             return super().execute(text)
         if self.read_only:
             return self.read_directly(extracted.code)
+        if self.profile.auto_approve:
+            return super().execute(text)
         installs = INSTALL_TOOL.search(extracted.code) is not None
         commands = (self.confirm_commands
                     and self.needs_command_approval(extracted.code))
@@ -642,7 +707,9 @@ class ChatSession(AgentLoop):
                             if limit is not None else float("inf"))
         # The chosen model, or else the first one still answering: models
         # that hit their limit stay out of the list until it resets.
-        available = self.speed.rank(self.available_models())
+        available = self.available_models()
+        if not self.profile.strongest_first:
+            available = self.speed.rank(available)
         model = (self.preferred_model if self.preferred_model is not None
                  and (self.preferred_model in available or not available)
                  else available[0] if available else self.conf.model_name)
@@ -668,6 +735,7 @@ class ChatSession(AgentLoop):
         failing output, "" when they pass, None when they may not run."""
         if ("run_command" not in self.tool_names
                 or self.confirm_commands
+                and not self.profile.auto_approve
                 and not self.allowlist.allows(TEST_COMMAND)):
             return None
         result = self.conf.sandbox.execute(
@@ -678,7 +746,9 @@ class ChatSession(AgentLoop):
         """Ask the model to verify its work against `request`."""
         if len(request) > CHECK_REQUEST_CHARS:
             request = request[:CHECK_REQUEST_CHARS] + " [...]"
-        return CHECK_MESSAGE.format(request=request)
+        message = (INTENSE_CHECK_MESSAGE if self.profile.plan
+                   else CHECK_MESSAGE)
+        return message.format(request=request)
 
     def turn(self, text: str, spoken: bool = False) -> str:
         """Answer one user message, using the tools as many steps as needed;
@@ -721,6 +791,9 @@ class ChatSession(AgentLoop):
         verify_rounds = 0
         repeats: dict[str, int] = {}
         broken: dict[str, int] = {}
+        profile = self.profile
+        planning = profile.plan and self.use_tools
+        plan_rounds = 0
         # "Vérifie ce fichier", "cherche", "explique": steps may only
         # read, and run without the sandbox (execute).
         review_only = self.turn_check is not None and self.intent.read_only
@@ -750,6 +823,8 @@ class ChatSession(AgentLoop):
                                    and self.intent.read_only)
                     self.read_only = review_only
                 answer = self.reply_to_user(result.text)
+                if planning:
+                    self.plan = read_plan(result.text) or self.plan
                 observation = ""
                 demo = (demo_code(result.text, self.tool_names)
                         if answer is None else None)
@@ -790,7 +865,7 @@ class ChatSession(AgentLoop):
                         if report:
                             observation += f"\n{report}"
                         note, stop = edit_loop(code, observation, repeats,
-                                               broken)
+                                               broken, profile)
                         observation += note
                     if code and self.turn_check is not None:
                         files = self.turn_check.step_report(code)
@@ -808,7 +883,7 @@ class ChatSession(AgentLoop):
                     last_failed = step_failed(observation)
                     key = (" ".join(code.split()), observation)
                     seen_steps[key] = seen_steps.get(key, 0) + 1
-                    if seen_steps[key] >= CHAT_REPEAT_STEPS:
+                    if seen_steps[key] >= profile.repeat_steps:
                         answer = (f"[turn stopped: the same step gave the "
                                   f"same result {seen_steps[key]} times]")
                         break
@@ -818,11 +893,11 @@ class ChatSession(AgentLoop):
                         idle_steps = stall_warnings = 0
                     else:
                         idle_steps += 1
-                    if idle_steps >= CHAT_STALL_STEPS:
+                    if idle_steps >= profile.stall_steps:
                         stall_warnings += 1
                         idle_steps = 0
-                        steps_idle = stall_warnings * CHAT_STALL_STEPS
-                        if stall_warnings > 2:
+                        steps_idle = stall_warnings * profile.stall_steps
+                        if stall_warnings > 2 and profile.stall_stops:
                             answer = (f"[turn stopped: {steps_idle} steps "
                                       + ("without an answer]" if review_only
                                          else "without changing any file]"))
@@ -830,9 +905,34 @@ class ChatSession(AgentLoop):
                         # Reading is the whole job of a check: no "write
                         # the next file now".
                         message = (REVIEW_STALL_MESSAGE if review_only
+                                   else INTENSE_STALL_MESSAGE
+                                   if not profile.stall_stops
                                    else STALL_MESSAGE if stall_warnings == 1
                                    else STALL_ANSWER_MESSAGE)
                         observation += message.format(steps=steps_idle)
+                    if (planning and profile.review_every
+                            and step % profile.review_every == 0):
+                        observation += PLAN_REVIEW_MESSAGE.format(step=step)
+                if (answer is not None and planning and not review_only
+                        and acted and plan_rounds < profile.plan_rounds):
+                    left = [item for done, item in self.plan if not done]
+                    if left:
+                        # Intense: no answer while the plan has work left.
+                        plan_rounds += 1
+                        steps_since_check = 0
+                        show_verify(plan_rounds, profile.plan_rounds,
+                                    [f"plan : {item}" for item in left])
+                        content = PLAN_LEFT_MESSAGE.format(
+                            count=len(left),
+                            items="\n".join(f"- [ ] {item}" for item in left))
+                        if observation:
+                            content = (f"{OBSERVATION}{observation}\n\n"
+                                       f"{content}")
+                        messages += [
+                            {"role": "assistant", "content": result.text},
+                            {"role": "user", "content": content},
+                        ]
+                        continue
                 if answer is not None and self.turn_check is not None:
                     # An answer the facts contradict goes back to the model.
                     claim = answer.lstrip()
@@ -840,10 +940,10 @@ class ChatSession(AgentLoop):
                         claim = claim[len(VERIFIED):]
                     problems = self.turn_check.problems(
                         text, self.intent, claim, self.run_tests)
-                    if problems and verify_rounds < CHAT_VERIFY_ROUNDS:
+                    if problems and verify_rounds < profile.verify_rounds:
                         verify_rounds += 1
                         steps_since_check = 0
-                        show_verify(verify_rounds, CHAT_VERIFY_ROUNDS,
+                        show_verify(verify_rounds, profile.verify_rounds,
                                     problems)
                         content = VERIFY_MESSAGE.format(problems="\n".join(
                             f"- {problem}" for problem in problems))
@@ -880,14 +980,14 @@ class ChatSession(AgentLoop):
                     # The check asks to fix what is missing: not for a
                     # judgment.
                     if (not self.check_work or not acted or review_only
-                            or checks >= CHAT_MAX_CHECKS):
+                            or checks >= profile.max_checks):
                         if checks:
                             answer += (f"\n\n[non verifie apres {checks} "
                                        "verification(s)]")
                         break
                     checks += 1
                     steps_since_check = 0
-                    show_check(checks, CHAT_MAX_CHECKS)
+                    show_check(checks, profile.max_checks)
                     content = unverified + self.check_message(text)
                     if observation:
                         content = f"{OBSERVATION}{observation}\n\n{content}"
@@ -920,6 +1020,8 @@ class ChatSession(AgentLoop):
             self.session_out += used_out
         if wrote:
             self.checkpoint()
+        if self.plan and all(done for done, _ in self.plan):
+            self.plan = []
         answer, self.suggestion = split_suggestion(answer)
         self.remember(text, answer, actions)
         return answer
@@ -931,8 +1033,9 @@ class ChatSession(AgentLoop):
         if record and self.journal is not None:
             self.journal.record(text, answer, actions, self.conf.model_name)
         stored = answer
-        if len(stored) > CHAT_ANSWER_CHARS:
-            stored = stored[:CHAT_ANSWER_CHARS] + "\n[... answer truncated]"
+        if len(stored) > self.profile.answer_chars:
+            stored = (stored[:self.profile.answer_chars]
+                      + "\n[... answer truncated]")
         if actions:
             used = ", ".join(dict.fromkeys(actions))
             stored += f"\n[tools used this turn: {used}]"
@@ -942,5 +1045,5 @@ class ChatSession(AgentLoop):
         ]
         while (len(self.history) > 2
                and self.history_tokens() * CHARS_PER_TOKEN
-               > CHAT_HISTORY_CHARS):
+               > self.profile.history_chars):
             del self.history[:2]

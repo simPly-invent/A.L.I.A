@@ -194,6 +194,58 @@ Answer: [verified] <what was done, and how you checked it, in the \
 user's language>
 """
 
+# Added to the agent's prompt in /intense mode.
+INTENSE_PROMPT = """\
+INTENSE MODE is on: the user wants the best possible result on a big \
+project, and pays for it. There is no step limit and no time limit, and \
+tokens are not to be saved: be thorough over fast. These rules come on \
+top of the ones above, and win over "keep answers short".
+- Keep a plan. Start every reply that acts with a checklist of the whole \
+work, then your Thought and code:
+Plan:
+- [x] <done and verified>
+- [ ] <left to do>
+  The first reply of a task writes the full plan: every requirement of the \
+request and of the documents it refers to, every file to write, the tests, \
+the run of the project, the README when there is one to keep up to date. \
+Rewrite the whole checklist each time it changes: tick an item only once a \
+step proved it works (its tests or its run printed the result), add what \
+you discover on the way. friday pins your last plan in every request, and \
+refuses your answer while an item is not ticked.
+- Build it properly: a clear structure in modules, error handling, the \
+edge cases, type hints and docstrings where the project uses them, and \
+tests for every feature (the project's test framework, pytest for \
+Python). Run the tests and the project itself, and fix every failure \
+before you tick an item.
+- Several steps in a row may read: understand the existing code before \
+you change it. Read whole files rather than guessing.
+- No step waits for the user: commands, installs and every other step \
+run at once. Use run_command freely (build, tests, the project itself, \
+the package manager), but never touch anything outside the project.
+- When a step fails, find the cause in the output before trying again: \
+never send the same step twice.
+- Answer only when every item is ticked: then say what you built, how it \
+is organised, how to run it and how you verified it.
+"""
+
+INTENSE_CHECK_MESSAGE = """\
+Before you finish, review the whole work as a demanding senior engineer \
+would, against the user's request:
+\"\"\"{request}\"\"\"
+1. Re-read the request and every document it refers to, and list each \
+requirement, the implicit ones too (errors handled, inputs validated, \
+usable output, documentation).
+2. Check each one against the project as it is now: read the files, run \
+the full test suite and the project itself.
+3. Look for what is still weak: an untested feature, an edge case, an \
+error that crashes instead of being reported, duplicated code, a \
+misleading name. Fix it with code steps and add the tests it lacks.
+4. Update your Plan checklist.
+Only when every item is ticked and verified by a step of this turn, reply:
+Answer: [verified] <what was built, how to run it, and how you checked \
+it, in the user's language>
+"""
+
 SYSTEM_PROMPT_CHAT = """\
 You are a coding assistant talking with the user about the project at \
 {root}. In this mode you have no tools and cannot read files: answer \

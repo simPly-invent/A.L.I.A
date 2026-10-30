@@ -21,6 +21,8 @@ from .tools.tools_agent import (
 from .tools.prompts import (
     CHECK_MESSAGE,
     END_CODE,
+    INTENSE_CHECK_MESSAGE,
+    INTENSE_PROMPT,
     FRIDAY_GUARD,
     FRIDAY_PERSONA,
     STOP_SEQUENCES,
@@ -54,6 +56,8 @@ __all__ = [
     "ProviderConfig",
     "create_newcontext",
     "CHECK_MESSAGE",
+    "INTENSE_CHECK_MESSAGE",
+    "INTENSE_PROMPT",
     "SYSTEM_PROMPT_CHAT",
     "SYSTEM_PROMPT_CHAT_AGENT",
     "FRIDAY_GUARD",

@@ -84,6 +84,7 @@ COMMANDS = [
     ("/model_name", "affiche le modele utilise"),
     ("/agent", "agent Build : lit et modifie les fichiers"),
     ("/chat", "agent Chat : conversation sans outils"),
+    ("/intense", "gros projets : plan, aucune limite, auto (on|off)"),
     ("/check", "verification du resultat (on|off)"),
     ("/rewrite", "reformule chaque message court avant envoi (on|off)"),
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
@@ -398,6 +399,8 @@ class PromptArea(Vertical):
         name, color = AGENTS[session.use_tools]
         line = Text()
         line.append(name, style=f"bold {color}")
+        if session.intense:
+            line.append("  INTENSE · AUTO", style=f"bold {WARNING}")
         if session.confirm_steps:
             line.append("  confirmation", style=WARNING)
         self.query_one(".agentline", Static).update(line)
@@ -1047,6 +1050,13 @@ class FridayApp(App[None]):
             self.action_palette()
         elif name in ("/agent", "/chat"):
             session.use_tools = name == "/agent"
+            self.refresh_status()
+        elif name == "/intense":
+            from .__main__ import intense_info
+
+            session.set_intense(not session.intense
+                                if arg not in ("on", "off") else arg == "on")
+            self.notify(intense_info(session))
             self.refresh_status()
         elif name == "/check":
             if arg in ("on", "off"):

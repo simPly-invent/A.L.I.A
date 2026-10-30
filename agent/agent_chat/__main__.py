@@ -52,6 +52,7 @@ HISTORY_SHOWN = 15
 HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
+/intense [on|off] gros projets : plan suivi, aucune limite, auto (sans accord)
 /check [on|off] verifie le resultat contre la demande avant de finir
 /rewrite [on|off] reformule chaque message court avant de l'envoyer
 /confirm [on|off] demande ton accord avant chaque etape de l'agent
@@ -94,6 +95,8 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--no-rewrite", action="store_true",
                         help="send each message as written, without "
                              "rewriting it first")
+    parser.add_argument("--intense", action="store_true",
+                        help="start in intense mode, for big projects")
     parser.add_argument("--confirm", action="store_true",
                         help="ask before running each step of the agent")
     parser.add_argument("--no-voice", action="store_true",
@@ -189,6 +192,16 @@ def approve_step(code: str) -> str | None:
     return "" if reply.lower() in ("n", "non", "no") else reply
 
 
+def intense_info(session: ChatSession) -> str:
+    """What /intense says after switching."""
+    if not session.intense:
+        return "mode intense : off (boucle normale)"
+    info = ("mode intense : on (aucune limite d'etapes, plan suivi, "
+            "verification poussee, beaucoup de tokens, auto : aucune "
+            "demande d'accord)")
+    return info if session.use_tools else info + " -- passe en /agent"
+
+
 def run_command(session: ChatSession, line: str) -> bool:
     """Handle a /command; return False when the user wants to quit."""
     name, _, arg = line.partition(" ")
@@ -200,6 +213,10 @@ def run_command(session: ChatSession, line: str) -> bool:
     elif name in ("/agent", "/chat"):
         session.use_tools = name == "/agent"
         print(f"mode {name[1:]}")
+    elif name == "/intense":
+        session.set_intense(not session.intense if arg not in ("on", "off")
+                            else arg == "on")
+        print(intense_info(session))
     elif name == "/check":
         if arg in ("on", "off"):
             session.check_work = arg == "on"
@@ -390,6 +407,7 @@ def main() -> None:
         session = ChatSession(conf, args.root, use_tools=not args.no_tools)
         session.journal = journal.Journal(args.root)
         session.preferred_model = args.model_name
+        session.set_intense(args.intense)
         session.confirm_steps = args.confirm
         session.rewrite = not args.no_rewrite
         session.confirm_commands = not args.allow_shell
