@@ -38,7 +38,7 @@ from textual.widgets.option_list import Option
 
 from llm import PROVIDERS, make_llm, spec_for_model
 from llm.registry import has_key
-from schemas.models_config import AUTHORIZED_LLM
+from schemas.models_config import AUTHORIZED_LLM, ROLES
 from schemas.tools.limits import (
     WATCH_COOLDOWN_SECONDS,
     WATCH_MAX_MODELS,
@@ -51,6 +51,7 @@ from src import journal, latency, listen, speech
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, farewell, greeting, set_listener
+from src.voice_rewrite import rewriter
 from src.watcher import RepoWatcher, review
 
 VERSION = "0.1.0"
@@ -90,7 +91,8 @@ COMMANDS = [
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
-    ("/voice", "voix on/off : lit les réponses à voix haute, sauf le code"),
+    ("/voice", "voix on/off/piper/kokoro/xtts : lit les réponses à voix haute, "
+               "sauf le code"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
     ("/diff", "ce que friday a modifie depuis le lancement"),
@@ -731,7 +733,10 @@ class FridayApp(App[None]):
         # Model -> when the mentor may try it again after a failure.
         self.watch_down: dict[str, float] = {}
         session.approve = self.approve_step
-        self.voice = speech.AnswerVoice(lambda: session.voice)
+        self.voice = speech.AnswerVoice(
+            lambda: session.voice,
+            rewriter(session.available_models,
+                     lambda: session.conf.model_name))
         session.on_answer = self.voice.heard
 
     def compose(self) -> ComposeResult:
@@ -822,6 +827,12 @@ class FridayApp(App[None]):
         tokens = session.session_in + session.session_out
         stats = Text()
         stats.append(f"{tokens:,} tokens", style=TEXT)
+        cached = getattr(session, "cached_in", 0)
+        if cached:
+            stats.append(f" (dont {cached:,} en cache)", style=MUTED)
+        context = getattr(session, "last_context", 0)
+        if context:
+            stats.append(f"  contexte {context:,}", style=MUTED)
         stats.append(f"  ~{session.history_tokens():,} en mémoire",
                      style=MUTED)
         self.query_one("#stats", Static).update(stats)
@@ -1097,8 +1108,11 @@ class FridayApp(App[None]):
             self.notify(f"diagnostics : "
                         f"{'on' if session.diagnostics else 'off'}")
         elif name == "/voice":
-            session.voice = (not session.voice if arg not in ("on", "off")
-                             else arg == "on")
+            if arg in speech.ENGINES:
+                speech.set_engine(arg)
+            session.voice = (not session.voice
+                             if arg not in ("on", "off", *speech.ENGINES)
+                             else arg != "off")
             if session.voice:
                 speech.warm_up()
             else:
@@ -1142,7 +1156,9 @@ class FridayApp(App[None]):
             self.system(Text(
                 f"session {session.session_in:,} "
                 f"in / {session.session_out:,} out  historique "
-                f"~{session.history_tokens():,} tokens", style=MUTED))
+                f"~{session.history_tokens():,} tokens  cache "
+                f"{getattr(session, 'cached_in', 0):,}  dernier contexte "
+                f"{getattr(session, 'last_context', 0):,}", style=MUTED))
         elif name == "/history":
             self.show_history(arg)
         elif name == "/resume":
@@ -1150,6 +1166,7 @@ class FridayApp(App[None]):
         elif name == "/new":
             session.clear()
             session.session_in = session.session_out = 0
+            session.cached_in = session.last_context = 0
             self.close_session()
             self.refresh_status()
         else:
@@ -1610,16 +1627,21 @@ class FridayApp(App[None]):
             status(panel.set_status, "observe les modifications")
 
     def watch_models(self) -> list[str]:
-        """Models the mentor tries, in order: the agent's current one,
-        then every other model with a key, minus those that failed lately
-        for the mentor or for the agent."""
+        """Models the mentor tries, in order: those of the "mentor" role
+        of models.json (Claude Opus), then the agent's current one, then
+        every other model with a key, minus those that failed lately for
+        the mentor or for the agent."""
         session = self.session
         now = time.monotonic()
         agent_down = getattr(session, "down", {})
         current = session.conf.model_name
-        models = [current] + [model for model in AUTHORIZED_LLM
-                              if model != current and model not in agent_down
-                              and has_key(spec_for_model(model))]
+        mentors = [model for model in ROLES.get("mentor", ())
+                   if has_key(spec_for_model(model))]
+        models = mentors + [current] + [
+            model for model in AUTHORIZED_LLM
+            if model != current and model not in agent_down
+            and has_key(spec_for_model(model))]
+        models = list(dict.fromkeys(models))
         return [model for model in models
                 if self.watch_down.get(model, 0.0) <= now][:WATCH_MAX_MODELS]
 

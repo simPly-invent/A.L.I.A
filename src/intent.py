@@ -24,12 +24,15 @@ from dataclasses import dataclass
 import httpx
 
 from llm import make_llm
+from schemas.models_config import ROLES
 
-# Model reading the requests; FRIDAY_INTENT_MODEL names another one, or
-# none (the patterns alone) when empty.
+# Model reading the requests: the first available one of the "intent"
+# role of models.json; FRIDAY_INTENT_MODEL names another one, or none
+# (the patterns alone) when empty.
 INTENT_MODEL_ENV = "FRIDAY_INTENT_MODEL"
-INTENT_MODEL = "openai/gpt-oss-20b"
 INTENT_TIMEOUT_SECONDS = 6.0
+# A local model may have to be loaded into memory first.
+LOCAL_INTENT_TIMEOUT_SECONDS = 20.0
 # gpt-oss reasons before it answers: its reasoning counts in max_tokens.
 INTENT_MAX_TOKENS = 600
 REWRITE_MAX_TOKENS = 1_000
@@ -171,8 +174,11 @@ def new_wording(request: str, rewrite: str) -> bool:
 
 def intent_model(available: list[str]) -> str | None:
     """The model reading the requests, when it has a key and quota."""
-    model = os.environ.get(INTENT_MODEL_ENV, INTENT_MODEL)
-    return model if model and model in available else None
+    if INTENT_MODEL_ENV in os.environ:
+        model = os.environ[INTENT_MODEL_ENV]
+        return model if model and model in available else None
+    return next((model for model in ROLES.get("intent", ())
+                 if model in available), None)
 
 
 def ask_intent(model: str, request: str, context: list[dict],
@@ -188,7 +194,11 @@ def ask_intent(model: str, request: str, context: list[dict],
         content = (f"Previous exchange:\n{earlier}\n\n"
                    f"Message to classify:\n{content}")
     llm = make_llm(model)
-    llm.timeout = INTENT_TIMEOUT_SECONDS
+    llm.timeout = (INTENT_TIMEOUT_SECONDS if llm.needs_key
+                   else LOCAL_INTENT_TIMEOUT_SECONDS)
+    if not llm.needs_key:
+        # A small local model keeps to the JSON asked for when forced.
+        llm.extra_payload["response_format"] = {"type": "json_object"}
     if model.startswith("openai/gpt-oss"):
         llm.extra_payload["reasoning_effort"] = "low"
     prompt = INTENT_PROMPT + REWRITE_PROMPT if rewrite else INTENT_PROMPT

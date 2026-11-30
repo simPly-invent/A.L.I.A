@@ -38,13 +38,17 @@ src/journal.py                 conversation history (/history, /resume)
 src/command_allowlist.py       commands that never ask for approval
 src/watcher.py                 mentor panel (/watch)
 src/speech.py                  text-to-speech: XTTS, Piper, say/espeak
+src/voice_rewrite.py           code blocks and tables rewritten as speech
+src/transcript.py              spoken messages corrected (Whisper's slips)
+src/verdict.py                 a local model judges whether a message is dumb
 src/listen.py                  speech-to-text for /talk: microphone + Whisper
 src/sandbox/                   isolated Python execution, MCP bridge
 src/mcp_client.py, src/mcp_sync_client.py   MCP client used by the bridge
 mcp_tools_workspace.py         MCP server: files, search, web, commands
 llm/                           OpenAI-compatible provider, registry, key rotation
 schemas/                       prompts, limits, data models, code extraction
-models.json                    providers, their URLs and the allowed models
+models.json                    the local models (Ollama), their roles
+models.remote.json             hosted providers, URLs, models (FRIDAY_MODELS=remote)
 src/pronunciations.json        how the French voice says English words
 xtts_voices.json               the XTTS voices to choose from (reference only)
 ```
@@ -144,6 +148,35 @@ clear comes back as is. Such a turn waits for the call before its first
 request, a few tenths of a second; `/rewrite off` or `--no-rewrite`
 sends each message as written, and the turn no longer waits.
 
+Locally no intent model is set, so nothing would fix Whisper's slips. A
+spoken message is then corrected first by the `transcript` role
+(`src/transcript.py`): the transcript alone, with the last exchange and
+the project's file and branch names, so that "le fichier spitch point
+paille" becomes "le fichier speech.py". It is a simpler job than reading
+the intent, and a 4B model does it (`qwen3.5:4b`, 1 to 2 s once loaded).
+The role's model that ran the last turn is preferred: on an 8 GB Mac
+Ollama holds one model at a time, and another one would be swapped in
+and out, 5 to 15 s each turn. A correction too far from what was heard
+(an answer, a sentence dropped: `plausible`) is not used. It shows as
+"compris : ..." and `/latence` times it ("transcrit");
+`FRIDAY_TRANSCRIPT_MODEL` names another model, empty for none.
+
+**Is it dumb?** Friday answers a dumb question or a bad idea bluntly:
+a joke built on the message, then "Non, plus sérieusement, vous êtes
+sérieux, là ?" and the verdict, then the real answer (`FRIDAY_PERSONA`).
+Before the turn, the `verdict` role (`src/verdict.py`, `qwen3.5:4b`
+locally, alongside the intent model) judges the message with the last
+exchange and answers in JSON: dumb or not, why, and the detail a joke
+could play on. Its verdict is pinned to the message of the turn's first
+request, marked as written by another model, and the turn's model
+(Claude) writes the answer, free to disagree. The jokes made are kept in
+`~/.local/share/friday/jokes.json` (the last 12, `FRIDAY_JOKES_FILE`)
+and listed to the model so that the next ones change image and opening.
+About 1.3 s for a normal message, 4 to 5 s for a dumb one (the model
+writes more); messages under 12 characters are not judged. `/latence`
+times it ("verdict"); `FRIDAY_VERDICT_MODEL` names another model, empty
+for none (the turn's model then judges alone).
+
 ### 3.3 Each step
 
 1. **Call.** `ask_model` sends the request; generation stops on
@@ -208,10 +241,45 @@ never handed over. In `/chat` mode the whole reply is the answer.
 
 ## 4. LLM providers
 
-- **Providers and models.** `models.json` lists each provider's
+- **Local or remote.** `models.json` lists models served on this
+  machine by Ollama (`make local`): a provider whose URL is `localhost`
+  needs no key, gets a 300 s timeout (the model may be loaded first), and
+  at startup friday checks that the server answers and which models are
+  pulled. Its `-8k` models are their base with an 8192-token context
+  (Ollama's default, 4096, cuts the prompt). `FRIDAY_MODELS=remote`
+  reads `models.remote.json` instead, `FRIDAY_MODELS=<path>` another file.
+- **Roles.** The `roles` section names the models of side jobs, the
+  first available one answering: `intent` (3.2), `fast` (spoken general
+  questions), `vision` (`read_image`), `voice` (code blocks and tables
+  said in words, 8.5), `transcript` (spoken messages corrected, 3.2),
+  `mentor` (the /watch panel, 7.4, tried before the turn's model),
+  `verdict` (is the message dumb, 3.2);
+  for `voice` and `transcript`, the turn's own model first when listed
+  (no model swapped in memory). Locally, no small model read the
+  intents reliably (`gemma3:1b`: 3 right out of 10, worse than the
+  patterns), so the patterns decide and messages are not rewritten.
+- **Providers and models.** The models file lists each provider's
   OpenAI-compatible URL and the allowed models (NVIDIA, Ollama, Groq,
   Gemini, Mistral, OpenRouter). `llm/registry.py` maps a model to its
   provider, key variable and extra payload.
+- **Claude through the subscription.** The `claude` provider, URL
+  `claude-code://cli`, serves `claude-code:<alias>` (`sonnet`, `haiku`,
+  `opus`) with the `claude` CLI of Claude Code (`llm/claude_code.py`):
+  the user's own login, no API key, available when the command is
+  installed. Each call is one run of `claude -p` as a bare model (its
+  tools, CLAUDE.md, hooks, plugins and MCP servers off; friday's system
+  prompt replacing its own; no session saved), the history sent whole
+  on stdin, about two seconds before the first word. The text streams
+  (`stream-json`) to `on_delta`; the CLI has no stop sequences, so the
+  text is cut at the first one and the run stopped. `max_tokens` and
+  `temperature` are ignored; `extra_payload` takes `effort` and
+  `fallback_model`. A failure is raised as the HTTP error the loop
+  handles: a usage limit as a 429, anything else as a 503, a timeout as
+  `httpx.ReadTimeout`. Listed last, it is never picked by default:
+  `--model-name claude-code:sonnet` or `/model`. Locally, `haiku` comes
+  first in the `transcript` role and `opus` is the `mentor`. With the
+  CLI listed, friday still counts as local (image tool), and
+  a local server down is only warned about.
 - **Which model.** Unless one was chosen (`--model-name`, `/model`),
   each turn starts on the first model of `models.json` that has a key
   and quota, the slow ones last: `llm/speed.py` times every request
@@ -290,7 +358,7 @@ hands the image to a vision model and returns its text. The image (png,
 jpg, gif, webp, bmp, tiff, inside the project) is reduced to 2048 pixels on
 its longest side and sent as a data URL with a prompt asking for every
 visible text copied exactly (code, errors, interface), then what the text
-does not say (layout, diagram, chart). The models of `VISION_MODELS`
+does not say (layout, diagram, chart). The models of the `vision` role
 (`mcp_tools_workspace.py`) are tried in turn: one without a key, over its
 quota, failing or answering nothing is skipped. Text read in an image goes
 through the injection detector like any tool output.
@@ -389,7 +457,8 @@ closed terminal loses nothing; the directory is readable by the user only
 `RepoWatcher` polls the project's files (no git needed) and keeps their
 text; once nothing moved for a few seconds, the diff since the last review
 goes to the model with the mentor prompt — one read-only completion, no
-tools. Its remarks appear in a side panel, for the developer's changes and
+tools. The models of the `mentor` role come first (Claude Opus through
+the CLI), then the turn's model and the others with a key. Its remarks appear in a side panel, for the developer's changes and
 for the agent's.
 
 ## 8. Voice output
@@ -400,8 +469,9 @@ for the agent's.
 
 | Engine | When | Notes |
 |---|---|---|
-| XTTS-v2 (`XTTS_VOICE`) | Apple Silicon with coqui-tts installed | natural, runs on the GPU (MPS), ~2 GB, non-commercial CPML license |
-| Piper (`PIPER_VOICE`) | elsewhere, or `FRIDAY_TTS=piper`, or if XTTS failed to load | fast, very stable, downloaded on first use |
+| XTTS-v2 (`XTTS_VOICE`) | `FRIDAY_TTS=xtts` (`--tts xtts`, `/voice xtts`), on Apple Silicon with coqui-tts installed | natural, runs on the GPU (MPS), ~2 GB, non-commercial CPML license |
+| Kokoro-82M (`KOKORO_VOICE`, `ff_siwis`) | the default, on Apple Silicon (where it is installed) | light (~330 MB, Apache 2.0), natural, a woman's voice; about 1.5 s of CPU for 8 s of speech, so it starts at once; gets whole sentences and reads the colons and parentheses itself |
+| Piper (`PIPER_VOICE`) | `FRIDAY_TTS=piper` (`--tts piper`, `/voice piper`), where Kokoro is not installed, or if XTTS or Kokoro failed to load | fast, very stable, downloaded on first use |
 | `say` / `espeak` | no Piper model or no audio player | system voices |
 
 `make voice` downloads the voices (and Whisper, see 9). The voice names are
@@ -489,9 +559,12 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   `spoken_end` aligns what it heard with the text (`difflib`), and the
   audio is cut at the first silence after the text's last word when words
   follow it or the sound goes on `CHECK_HUM_SECONDS` past it. When Whisper
-  did not recognize the end of the text, nothing is cut. Off with
-  `FRIDAY_TTS_CHECK=0` (each piece is then ready a little sooner), or when
-  Whisper was not downloaded (`make voice`).
+  did not recognize the end of the text, nothing is cut. Off by default:
+  on with `FRIDAY_TTS_CHECK=1`, and only when Whisper was downloaded
+  (`make voice`). XTTS synthesizes slower than it speaks on a Mac (about
+  9 s for 6.5 s of speech on an M-series GPU), and the check, with its
+  new tries, made a piece take up to 27 s: long silences at the sentence
+  ends. Each piece is now synthesized once, as XTTS reads it.
 - **Playback.** The audio goes straight to the sound card through
   `sounddevice`, with no player to start, so no gap between sentences, and
   a large buffer (`latency="high"`): with a small one, the load of XTTS
@@ -505,6 +578,20 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
 Measured on an Apple Silicon Mac, when XTTS still streamed sentence by
 sentence: first sound about 0.3 s after the first sentence is written with
 Piper, about 2.7 s with XTTS.
+
+### 8.5 Code and tables in words
+
+Dropped from the speech, a code block leaves "the fix is below" and then
+silence. When the streamed answer reaches a line opening a code block or
+a table (`REWRITTEN_START`), `SpeechStream` pauses there: the prose
+before it was read as it came. At the end of the turn, a helper thread
+sends the rest (up to the `Next:` line) and the end of what was said to
+the `voice` role (`src/voice_rewrite.py`; the turn's model if listed),
+which answers in a few spoken French sentences: what the code does or
+changes, what the table shows. That text is read instead, the answer on
+screen revealed along with it. When the model fails, times out (8 s, 20 s
+locally) or none is set (`FRIDAY_VOICE_MODEL=` empty), the rest is read
+as before, code dropped. An answer of code alone is said in words too.
 
 ## 9. Voice input: /talk
 
@@ -581,7 +668,8 @@ once when listening starts.
 | File | Content |
 |---|---|
 | `.env` | API keys (`make keys`), chmod 600 |
-| `models.json` | providers, URLs, allowed models, declared rate limits |
+| `models.json` | local models (Ollama) and their roles |
+| `models.remote.json` | hosted providers, URLs, allowed models, roles, declared rate limits |
 | `src/pronunciations.json` | respellings for the French voice |
 | `xtts_voices.json` | XTTS voices by pitch (reference, not read by the code) |
 | `~/.config/friday/allowed_commands` | commands that never ask |
@@ -603,21 +691,28 @@ once when listening starts.
 
 | Variable | Effect |
 |---|---|
-| `FRIDAY_TTS=piper` | use Piper even on Apple Silicon |
+| `FRIDAY_MODELS` | `local` (default, `models.json`), `remote` (`models.remote.json`) or a path |
+| `FRIDAY_TTS=piper` / `kokoro` / `xtts` | use Piper / Kokoro (the default) / XTTS |
+| `--tts piper` / `kokoro` / `xtts`, `/voice piper` / `kokoro` / `xtts` | the same choice, at launch / during the session (read again at each sentence) |
 | `FRIDAY_VOICE` | system voice for `say` / `espeak` |
 | `FRIDAY_PIPER_DIR` | where Piper voices are stored |
 | `FRIDAY_MIC` | microphone for `/talk`, by (part of its) name |
 | `FRIDAY_VOICE_DIR` | folder of .wav files (clean French speech, 20 to 90 s) whose voice XTTS clones instead of `XTTS_VOICE` (`~/.local/share/friday/voice`) |
 | `FRIDAY_STT=faster` | transcribe `/talk` with faster-whisper on the CPU, not mlx-whisper |
-| `FRIDAY_INTENT_MODEL` | model reading what each message asks for (3.2); `openai/gpt-oss-20b` by default, empty for the keyword patterns alone |
-| `FRIDAY_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); `openai/gpt-oss-20b` by default, empty for none |
+| `FRIDAY_VERDICT_MODEL` | model judging whether a message is dumb (3.2); the `verdict` role by default, empty for none |
+| `FRIDAY_JOKES_FILE` | where the last jokes are kept (default `~/.local/share/friday/jokes.json`) |
+| `FRIDAY_TRANSCRIPT_MODEL` | model correcting spoken messages when no intent model can (3.2); the `transcript` role of the models file by default, empty for none |
+| `FRIDAY_VOICE_MODEL` | model saying code blocks and tables in words (8.5); the `voice` role of the models file by default, empty for none |
+| `FRIDAY_INTENT_MODEL` | model reading what each message asks for (3.2); the `intent` role of the models file by default, empty for the keyword patterns alone |
+| `FRIDAY_FAST_MODEL` | model for spoken general questions ("c'est quoi un tuple ?"); the `fast` role of the models file by default, empty for none |
 | `FRIDAY_LATENCY_LOG` | where `/latence` keeps each turn's timings (`~/.local/share/friday/latency.jsonl`) |
 | `FRIDAY_HISTORY_DIR` | where the conversations are saved |
 | `FRIDAY_SPEED_FILE` | where the models' speed is kept (`~/.local/share/friday/speed.json`) |
 
 ### Make targets
 
-`make install` (dependencies, keys, alias, voices), `make keys`,
+`make install` (dependencies, keys, alias, voices), `make local`
+(Ollama and the local models), `make keys`,
 `make alias`, `make voice`, `make chat`, `make lint`, `make clean`.
 
 ## 11. Known limits

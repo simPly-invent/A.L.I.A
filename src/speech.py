@@ -6,7 +6,9 @@ code is not read at all.
 
 On Apple Silicon the voice is XTTS-v2's " Black", on the GPU
 (about 2 GB, loaded in the background by warm_up(): the TUI shows its
-progress). Elsewhere, or with FRIDAY_TTS=piper, it is Piper's French
+progress), when FRIDAY_TTS=xtts (--tts xtts, /voice xtts). By default it
+is Kokoro-82M's French "siwis", light and natural; where Kokoro is not
+installed, or with FRIDAY_TTS=piper, Piper's French
 "pierre" (fr_FR-upmc-medium). `make voice` downloads them. Without either,
 the system voice reads: `say` on macOS (Thomas, or the one named by
 FRIDAY_VOICE), `espeak` elsewhere.
@@ -39,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
 
 from . import latency
 
@@ -74,7 +77,21 @@ PIPER_MODEL = PIPER_DIR / f"{PIPER_VOICE}.onnx"
 PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 # Below 1 speaks faster.
 PIPER_LENGTH_SCALE = 0.9
+# Kokoro-82M (about 330 MB, Apache 2.0): a light neural voice, about six
+# times faster than it speaks on a Mac's CPU, more natural than Piper.
+# Its French voice is a woman's, "siwis". It gets whole sentences: it
+# reads the colons and parentheses itself.
+KOKORO_REPO = "hexgrad/Kokoro-82M"
+KOKORO_LANG = "f"
+KOKORO_VOICE = "ff_siwis"
+KOKORO_SPEED = 1.1
+KOKORO_RATE = 24000
+KOKORO_PAUSE_SECONDS = 0.3
 ENGINE_ENV = "FRIDAY_TTS"
+# Kokoro, light and natural; Piper where Kokoro is not installed (it is
+# only on Apple Silicon) or failed to load. FRIDAY_TTS (--tts, /voice)
+# picks another one.
+DEFAULT_ENGINE = "kokoro"
 XTTS_SPEED = 1.25
 # XTTS gets whole sentences, grouped up to XTTS_PIECE_CHARS (its limit
 # in French is 273), each piece in one call, never streamed in chunks:
@@ -115,12 +132,15 @@ XTTS_SECONDS_PER_CHAR = 0.11
 XTTS_EXTRA_SECONDS = 1.0
 XTTS_SPOKEN_SECONDS_PER_CHAR = 0.055
 XTTS_RATE = 24000
-# What XTTS said, checked by Whisper against the text (2 to 3 s a
-# piece): what follows the text's last word (invented syllables, a hum)
-# is cut, and a piece read with a part missing (XTTS stopped in the
-# middle, then babbled) or with invented words is synthesized again, at
-# most CHECK_RETRIES times; the best reading is kept. FRIDAY_TTS_CHECK=0
-# turns it off; without Whisper (`make voice`) it is off.
+# With FRIDAY_TTS_CHECK=1, what XTTS said is checked by Whisper against
+# the text (1.5 to 3 s a piece): what follows the text's last word
+# (invented syllables, a hum) is cut, and a piece read with a part
+# missing (XTTS stopped in the middle, then babbled) or with invented
+# words is synthesized again, at most CHECK_RETRIES times; the best
+# reading is kept. Off by default: XTTS synthesizes slower than it
+# speaks on a Mac (x1.35 on an M-series GPU), and each check or new try
+# was a gap of several seconds in the reading. Without Whisper (`make
+# voice`) it is off.
 CHECK_ENV = "FRIDAY_TTS_CHECK"
 CHECK_RATE = 16000
 CHECK_RETRIES = 2
@@ -219,6 +239,9 @@ NEXT_LINE = re.compile(r"^\s*[*_]*\s*Next\s*:", re.IGNORECASE)
 # Copied by the model from its history (ChatSession.remember): not said.
 TOOLS_NOTE = re.compile(r"\[tools used this turn:.*", re.IGNORECASE)
 TAG = re.compile(r"^\s*\[(?:verified|not verified)[^\]]*\]\s*", re.IGNORECASE)
+# Where a rewriter takes over the reading (src/voice_rewrite.py): a code
+# block or a table.
+REWRITTEN_START = re.compile(r"^\s*(?:```|~~~|\|)")
 
 # A text to read and the position in the answer it reads up to; a part of
 # audio: 16-bit frames, rate, pause after it, answer position at its end;
@@ -226,6 +249,9 @@ TAG = re.compile(r"^\s*\[(?:verified|not verified)[^\]]*\]\s*", re.IGNORECASE)
 Text = tuple[str, int]
 Audio = tuple[bytes, int, float, int]
 Progress = Callable[[int, float], None]
+# The rest of an answer as it is said, from what was said and that rest;
+# None to read it as written.
+Rewrite = Callable[[str, str], "str | None"]
 # Inside a piece, the text shown runs no further than this share of it
 # before its audio has ended: the estimate of its length may be short.
 READ_SHARE_BEFORE_END = 0.9
@@ -244,10 +270,26 @@ _reading = 0
 _timed_generation = -1
 
 
+ENGINES = ("piper", "xtts", "kokoro")
+# The engines whose audio friday synthesizes and plays itself.
+NEURAL = ENGINES
+
+
+def set_engine(engine: str) -> None:
+    """Read the next answers with `engine` (one of ENGINES): the
+    choice of FRIDAY_TTS, read again at each sentence."""
+    if engine not in ENGINES:
+        raise ValueError(f"moteur inconnu : {engine!r} ({', '.join(ENGINES)})")
+    os.environ[ENGINE_ENV] = engine
+
+
 def tts_command() -> str | None:
-    """What reads the answers: "xtts", "piper", a system command, or None."""
+    """What reads the answers: "xtts", "kokoro", "piper", a system
+    command, or None."""
     if xtts_ready():
         return "xtts"
+    if kokoro_ready():
+        return "kokoro"
     if piper_ready():
         return "piper"
     return next((name for name in TTS_COMMANDS if shutil.which(name)), None)
@@ -260,10 +302,36 @@ def audio_player() -> str | None:
 def xtts_ready() -> bool:
     """Apple Silicon with XTTS installed, unless FRIDAY_TTS says otherwise
     or loading it already failed."""
-    return (os.environ.get(ENGINE_ENV, "xtts") == "xtts"
+    return (os.environ.get(ENGINE_ENV, DEFAULT_ENGINE) == "xtts"
             and sys.platform == "darwin" and platform.machine() == "arm64"
             and not _xtts["error"] and audio_player() is not None
             and importlib.util.find_spec("TTS") is not None)
+
+
+def kokoro_ready() -> bool:
+    """Kokoro installed and chosen (FRIDAY_TTS=kokoro), unless loading it
+    already failed."""
+    return (os.environ.get(ENGINE_ENV, DEFAULT_ENGINE) == "kokoro"
+            and not _kokoro["error"] and audio_player() is not None
+            and importlib.util.find_spec("kokoro") is not None)
+
+
+def kokoro_pipeline() -> Any:
+    """Kokoro's French pipeline, loaded once (downloaded on first use)."""
+    with _kokoro_lock:
+        if _kokoro["pipeline"] is None:
+            try:
+                quiet_libraries()
+                from kokoro import KPipeline
+                from loguru import logger
+                for name in ("kokoro", "misaki"):
+                    logger.disable(name)
+                _kokoro["pipeline"] = KPipeline(lang_code=KOKORO_LANG,
+                                                repo_id=KOKORO_REPO)
+            except Exception as error:
+                _kokoro["error"] = str(error)
+                raise
+        return _kokoro["pipeline"]
 
 
 def piper_ready() -> bool:
@@ -306,9 +374,14 @@ def download_piper() -> None:
 
 
 def download_voices() -> None:
-    """`make voice`: the Piper voice, and XTTS where it runs."""
+    """`make voice`: the Piper voice, Kokoro and XTTS where they run."""
     download_piper()
     print(f"voix Piper {PIPER_VOICE} : {PIPER_DIR}")
+    if importlib.util.find_spec("kokoro") is not None:
+        print("voix Kokoro (~330 Mo)...", flush=True)
+        kokoro_pipeline()
+        list(synthesize("kokoro", "Bonjour."))
+        print(f"voix Kokoro {KOKORO_VOICE} : prete")
     if xtts_ready():
         print("voix XTTS (~2 Go, licence non commerciale)...", flush=True)
         xtts_model()
@@ -322,6 +395,8 @@ _xtts_lock = threading.Lock()
 _check_lock = threading.Lock()
 # One XTTS synthesis at a time: an answer and the acknowledgments.
 _synth_lock = threading.Lock()
+_kokoro: dict[str, Any] = {"pipeline": None, "error": ""}
+_kokoro_lock = threading.Lock()
 
 
 def safe_progress_bars() -> None:
@@ -481,6 +556,8 @@ def warm_up() -> None:
         if _xtts["model"] is None and _xtts["step"] is None:
             warm_step(0)
             threading.Thread(target=warm_xtts, daemon=True).start()
+    elif kokoro_ready():
+        threading.Thread(target=warm_kokoro, daemon=True).start()
     elif piper_ready():
         threading.Thread(target=warm_piper, daemon=True).start()
 
@@ -494,6 +571,16 @@ def warm_xtts() -> None:
     prepare_acks("xtts")
 
 
+def warm_kokoro() -> None:
+    try:
+        kokoro_pipeline()
+        # The first synthesis loads the voice and warms the model up.
+        list(synthesize("kokoro", "Bonjour."))
+    except Exception:  # noqa: BLE001
+        return
+    prepare_acks("kokoro")
+
+
 def warm_piper() -> None:
     try:
         piper_voice()
@@ -503,7 +590,7 @@ def warm_piper() -> None:
 
 
 def ack_file(engine: str, phrase: str) -> Path:
-    voice = {"xtts": xtts_voice(),
+    voice = {"xtts": xtts_voice(), "kokoro": KOKORO_VOICE,
              "piper": f"{PIPER_VOICE}-{PIPER_SPEAKER}"}.get(engine, engine)
     digest = hashlib.sha1(f"{engine}|{voice}|{phrase}".encode())
     return ACK_DIR / f"{digest.hexdigest()[:16]}.wav"
@@ -539,7 +626,7 @@ def acknowledge() -> bool:
     if engine is None:
         return False
     phrase = random.choice(ACK_PHRASES)
-    if engine in ("xtts", "piper"):
+    if engine in NEURAL:
         path = ack_file(engine, phrase)
         if not path.exists():
             return False
@@ -575,7 +662,7 @@ def sounded(generation: int) -> None:
 
 
 def checker() -> Any:
-    """Whisper, to hear what XTTS said; None when FRIDAY_TTS_CHECK=0 or
+    """Whisper, to hear what XTTS said; None unless FRIDAY_TTS_CHECK=1, or
     when it was not downloaded: it is never downloaded here. The warm-up
     and the first reading may ask at once: it is loaded only once."""
     with _check_lock:
@@ -584,7 +671,7 @@ def checker() -> Any:
 
 @cache
 def load_checker() -> Any:
-    if os.environ.get(CHECK_ENV, "1") == "0":
+    if os.environ.get(CHECK_ENV, "0") != "1":
         return None
     try:
         from faster_whisper.utils import download_model
@@ -922,15 +1009,18 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
         model, speaker = xtts_model()
         limit = int((XTTS_EXTRA_SECONDS + len(text) * XTTS_SECONDS_PER_CHAR)
                     * XTTS_RATE)
-        with _synth_lock:
-            wav = model.inference(
-                text, "fr", *speaker, speed=XTTS_SPEED,
-                temperature=XTTS_TEMPERATURE, top_p=XTTS_TOP_P)["wav"]
-        if hasattr(wav, "cpu"):
-            wav = wav.detach().cpu()
         said = checked(text, model, speaker, limit)
         if len(said):
             yield faded(tightened(said), XTTS_RATE), XTTS_RATE, False
+        return
+    if engine == "kokoro":
+        pipeline = kokoro_pipeline()
+        with _synth_lock:
+            results = [audio for _, _, audio in pipeline(
+                text, voice=KOKORO_VOICE, speed=KOKORO_SPEED)
+                if audio is not None]
+        for audio in results:
+            yield int16(audio), KOKORO_RATE, True
         return
     from piper import SynthesisConfig
     config = SynthesisConfig(speaker_id=PIPER_SPEAKER,
@@ -948,6 +1038,15 @@ def pieces(engine: str, text: str, first: int = 0,
     are left out, pause included, so they never make the voice wait."""
     if engine == "xtts":
         yield from xtts_pieces(text, first, alone)
+        return
+    if engine == "kokoro":
+        start = 0
+        for part in text.split(LONG_PAUSE):
+            position = min(start + len(part) + 1, len(text))
+            piece = " ".join(PAUSE_MARKS.sub(" ", part).split())
+            if re.search(r"\w", piece):
+                yield piece, KOKORO_PAUSE_SECONDS, start, position
+            start = position
         return
     parts = PAUSE_MARKS.split(text)
     start = position = 0
@@ -1295,13 +1394,20 @@ class SpeechStream:
     """An answer read aloud while it is being written: feed() it the text
     as it arrives, finish() at its end. A line is read once complete (a
     title is only known by the next one), and in the line being written
-    every finished sentence, so the voice starts with the first one."""
+    every finished sentence, so the voice starts with the first one.
+
+    With `rewrite`, the reading pauses at the first code block or table;
+    finish() has the rest rewritten as speech, in a helper thread, and
+    reads that, or the rest as written when the rewrite fails."""
 
     def __init__(self, on_progress: Progress | None = None,
-                 timed: bool = False) -> None:
+                 timed: bool = False,
+                 rewrite: Rewrite | None = None) -> None:
         global _reading, _timed_generation
         stop(ack=False)
         self.engine = tts_command()
+        self.rewrite = rewrite
+        self.held = False      # paused for the rewrite
         self.generation = _generation
         if timed:
             _timed_generation = self.generation
@@ -1314,7 +1420,7 @@ class SpeechStream:
         self.texts: queue.Queue[Text | None] = queue.Queue()
         if self.engine is None:
             return
-        target = (read_aloud if self.engine in ("xtts", "piper")
+        target = (read_aloud if self.engine in NEURAL
                   else read_with_command)
         with _lock:
             _reading += 1
@@ -1328,15 +1434,41 @@ class SpeechStream:
 
     def finish(self) -> None:
         self.read(final=True)
+        if self.held and self.engine is not None:
+            threading.Thread(target=self.read_rewritten, daemon=True).start()
+            return
+        self.texts.put(None)
+
+    def read_rewritten(self) -> None:
+        """Queue the rest of the answer as rewritten, or as written."""
+        rest = self.raw[self.line_start:]
+        lines = rest.split("\n")
+        cut = next((index for index, line in enumerate(lines)
+                    if NEXT_LINE.match(line)), len(lines))
+        rest = "\n".join(lines[:cut])
+        end = self.line_start + len(rest)
+        spoken = ""
+        if self.rewrite is not None and self.generation == _generation:
+            said = TAG.sub("", self.raw[:self.line_start])
+            spoken = spoken_text(self.rewrite(said, rest) or "")
+        if spoken and self.generation == _generation:
+            self.texts.put((spoken, end))
+        else:
+            self.held, self.rewrite = False, None
+            self.read(final=True)
         self.texts.put(None)
 
     def read(self, final: bool) -> None:
         """Queue what can be read of the text received so far."""
-        if self.engine is None or self.ended:
+        if self.engine is None or self.ended or self.held:
             return
         lines = self.raw.split("\n")
         complete = len(lines) if final else len(lines) - 1
         while self.line < complete and not self.ended:
+            if self.rewrite is not None and not self.in_code and (
+                    REWRITTEN_START.match(lines[self.line])):
+                self.held = True
+                return
             self.say(self.line_text(lines, self.line),
                      self.line_start + len(lines[self.line]))
             self.line_start += len(lines[self.line]) + 1
@@ -1344,6 +1476,9 @@ class SpeechStream:
         if final or self.ended or self.in_code or self.line >= len(lines):
             return
         line = lines[self.line]
+        if self.rewrite is not None and REWRITTEN_START.match(line):
+            self.held = True
+            return
         if NEXT_LINE.match(line) or "Next:".startswith(line.strip()[:5]):
             return
         ends = [match.end() for match in SENTENCE_END.finditer(line)
@@ -1379,10 +1514,13 @@ class AnswerVoice:
     """A turn's answer read aloud: heard() gets it while the model writes
     it (ChatSession.on_answer), done() at the end of the turn finishes
     that reading, or reads the whole answer if none was streamed. Its
-    first sound is timed (latency)."""
+    first sound is timed (latency). `rewrite` says code blocks and
+    tables in words (SpeechStream)."""
 
-    def __init__(self, enabled: Callable[[], bool]) -> None:
+    def __init__(self, enabled: Callable[[], bool],
+                 rewrite: Rewrite | None = None) -> None:
         self.enabled = enabled
+        self.rewrite = rewrite
         self.stream: SpeechStream | None = None
         # Set for a spoken turn: how far the answer is read (SpeechStream).
         self.on_progress: Progress | None = None
@@ -1396,7 +1534,8 @@ class AnswerVoice:
             self.stream = None
             return
         if self.stream is None:
-            self.stream = SpeechStream(self.on_progress, timed=True)
+            self.stream = SpeechStream(self.on_progress, timed=True,
+                                       rewrite=self.rewrite)
         self.stream.feed(text)
 
     def done(self, answer: str, failed: bool) -> None:
@@ -1407,15 +1546,18 @@ class AnswerVoice:
         elif stream is not None:
             stream.finish()
         else:
-            speak(answer, self.on_progress, timed=True)
+            speak(answer, self.on_progress, timed=True, rewrite=self.rewrite)
 
 
 def speak(answer: str, on_progress: Progress | None = None,
-          timed: bool = False) -> bool:
-    """Read `answer` aloud in the background; False if nothing is read."""
-    if tts_command() is None or not spoken_text(answer):
+          timed: bool = False, rewrite: Rewrite | None = None) -> bool:
+    """Read `answer` aloud in the background; False if nothing is read.
+    With `rewrite`, an answer of code alone is said in words."""
+    rewritten = rewrite is not None and any(
+        REWRITTEN_START.match(line) for line in answer.split("\n"))
+    if tts_command() is None or not (spoken_text(answer) or rewritten):
         return False
-    stream = SpeechStream(on_progress, timed)
+    stream = SpeechStream(on_progress, timed, rewrite)
     stream.feed(answer)
     stream.finish()
     return True

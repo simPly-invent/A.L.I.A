@@ -40,6 +40,7 @@ from src.display_func import (
     show_error,
     show_turn_stats,
 )
+from src.voice_rewrite import rewriter
 
 try:
     import readline  # noqa: F401  (line editing and history in input())
@@ -101,6 +102,12 @@ def parse_chat_args() -> argparse.Namespace:
                         help="ask before running each step of the agent")
     parser.add_argument("--no-voice", action="store_true",
                         help="do not read the final answers aloud")
+    parser.add_argument("--tts", choices=speech.ENGINES, default=None,
+                        help="voice engine: piper (fast, light), kokoro "
+                             "(light and natural, about 330 MB) or xtts "
+                             "(the most natural, about 2 GB, slow); "
+                             "default: kokoro, piper where it is not "
+                             "installed")
     parser.add_argument("--plain", action="store_true",
                         help="line-based interface instead of the "
                              "full-screen one")
@@ -108,6 +115,8 @@ def parse_chat_args() -> argparse.Namespace:
                         help="JSON lines on stdin/stdout, for an editor "
                              "extension (implies --no-voice)")
     args = parser.parse_args()
+    if args.tts is not None:
+        speech.set_engine(args.tts)
     if not args.root.is_dir():
         parser.error(f"--root: not a directory: {args.root}")
     if args.model_name is not None and args.model_name not in AUTHORIZED_LLM:
@@ -248,8 +257,11 @@ def run_command(session: ChatSession, line: str) -> bool:
             session.diagnostics = arg == "on"
         print(f"diagnostics : {'on' if session.diagnostics else 'off'}")
     elif name == "/voice":
-        session.voice = (not session.voice if arg not in ("on", "off")
-                         else arg == "on")
+        if arg in speech.ENGINES:
+            speech.set_engine(arg)
+        session.voice = (not session.voice if arg not in ("on", "off",
+                                                          *speech.ENGINES)
+                         else arg != "off")
         if session.voice:
             speech.warm_up()
             wait_for_voice()
@@ -344,7 +356,9 @@ def repl(session: ChatSession) -> None:
     print(f"friday sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
-    voice = speech.AnswerVoice(lambda: session.voice)
+    voice = speech.AnswerVoice(
+        lambda: session.voice,
+        rewriter(session.available_models, lambda: session.conf.model_name))
     session.on_answer = voice.heard
     while True:
         try:

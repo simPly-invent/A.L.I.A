@@ -47,6 +47,9 @@ EXIT_MARGIN_SECONDS = 10
 # a pause), so that an interruption from the TUI lands this fast.
 INTERRUPT_POLL_SECONDS = 0.1
 REQUEST_TIMEOUT_SECONDS = 60.0
+# A local model may be loaded first, then reads the prompt at a few
+# hundred tokens per second on a small machine.
+LOCAL_REQUEST_TIMEOUT_SECONDS = 300.0
 MAX_EMPTY_RESPONSES = 2
 MAX_WAITS = 3
 MAX_RETRY_AFTER_SECONDS = 30.0

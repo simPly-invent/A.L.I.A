@@ -7,6 +7,7 @@ class LLMResult(BaseModel):
     text: str
     input_tokens: int
     output_tokens: int
+    cached_tokens: int = 0  # input tokens served from the provider's cache
     latency_ms: float
     model_name: str = ""
     api_url: str = ""

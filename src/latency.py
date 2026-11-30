@@ -22,7 +22,8 @@ LOG_FILE = Path(os.environ.get(
     Path.home() / ".local" / "share" / "friday" / "latency.jsonl"))
 KEPT = 10
 # The steps, in their usual order, with their label in /latence.
-STEPS = (("sent", "envoi"), ("intent", "intention"),
+STEPS = (("transcript", "transcrit"), ("sent", "envoi"),
+         ("intent", "intention"), ("verdict", "verdict"),
          ("first_word", "1er mot"),
          ("ack", "accuse"), ("first_sound", "1er son"),
          ("done", "fin du tour"))

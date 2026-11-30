@@ -26,8 +26,17 @@ How every part works, pipeline by pipeline: [DOCUMENTATION.md](DOCUMENTATION.md)
 
 ```bash
 make install        # uv sync, asks for the API keys, adds the `friday` alias
+make local          # Ollama and the local models of models.json (~8 GB)
 source ~/.zshrc
 ```
+
+Friday runs **fully locally** by default: the models of `models.json` are
+served on this machine by Ollama (`make local` installs it and downloads
+them), no API key and no network needed. On 8 GB of memory they are 3-4B
+models: slower (10-30 s an answer) and weaker than hosted ones, and the
+voice is Piper rather than XTTS, to leave its 2 GB to the model.
+`FRIDAY_MODELS=remote` uses the hosted providers of `models.remote.json`
+instead (keys from `make keys`).
 
 The pieces can be run on their own:
 
@@ -70,8 +79,8 @@ In the chat:
 | `/allow [command]` | list the commands that never ask (in `~/.config/friday/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
 | `/disallow command` | remove a command from that list |
 | `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
-| `/voice [on\|off]` | toggle the voice (or set it): reads the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). On Apple Silicon the voice is an XTTS-v2 voice (`XTTS_VOICE` in `src/speech.py`, see `xtts_voices.json`) on the GPU (about 2 GB, non-commercial CPML license): it warms up once, for about a minute, a bar replacing the prompt meanwhile, then stays loaded: `/voice off` and `/voice on` are instant. Elsewhere, or with `FRIDAY_TTS=piper`, Piper's French "pierre". `make voice` downloads them; without either, `say` on macOS (Thomas, or `FRIDAY_VOICE`), `espeak` elsewhere |
-| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for about 1 second (`SEND_SILENCE_SECONDS`), 0.6 s after a finished sentence. A spoken general question ("c'est quoi un tuple ?") goes to a quicker model (`FRIDAY_FAST_MODEL`), and a message still unanswered after 1.2 s gets a short "Je regarde.". The answer is short and spoken, written word by word as it is read; saying "au revoir Friday" (or "fin de l'écoute", "stop") ends `/talk`. Typed messages are not affected. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
+| `/voice [on\|off\|piper\|kokoro\|xtts]` | toggle the voice (or set it; `piper`, `kokoro` or `xtts` switches the engine at once and turns the voice on, as `--tts piper|kokoro|xtts` does at launch): reads the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). The default voice is Kokoro-82M's French "siwis" (about 330 MB, Apache 2.0): natural and light, it starts at once. Where Kokoro is not installed, or with `--tts piper` / `/voice piper`, Piper's French "pierre", fast and light. With `--tts xtts` or `/voice xtts`, on Apple Silicon, an XTTS-v2 voice (`XTTS_VOICE` in `src/speech.py`, see `xtts_voices.json`) on the GPU (about 2 GB, non-commercial CPML license): it warms up once, for about a minute, a bar replacing the prompt meanwhile, then stays loaded. `make voice` downloads them; without either, `say` on macOS (Thomas, or `FRIDAY_VOICE`), `espeak` elsewhere |
+| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for about 1 second (`SEND_SILENCE_SECONDS`), 0.6 s after a finished sentence. A spoken general question ("c'est quoi un tuple ?") goes to a quicker model (the `fast` role of the models file, or `FRIDAY_FAST_MODEL`), and a message still unanswered after 1.2 s gets a short "Je regarde.". The answer is short and spoken, written word by word as it is read; saying "au revoir Friday" (or "fin de l'écoute", "stop") ends `/talk`. Typed messages are not affected. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
 | `/history [word]` | past conversations, newest first, or those containing a word; every exchange is saved in `~/.local/share/friday/history/` |
 | `/resume n` | take back conversation `n` of `/history`: friday gets its context again, and what follows is added to it |
 | `/model [name]`| show or change the model                            |
@@ -136,7 +145,7 @@ the server's process, never in the sandbox.
 | `session_diff(filepath)` | diff of what friday itself changed since it started (new and deleted files included, works outside git) |
 | `web_search(query)` | DuckDuckGo results: title, URL, snippet |
 | `fetch_url(url)` | visible text of a web page |
-| `read_image(filepath, question)` | an image of the project (screenshot, diagram, photo of a subject) read by a vision model: its text copied exactly, then what it shows; the first of `VISION_MODELS` with a key and quota answers (network only) |
+| `read_image(filepath, question)` | an image of the project (screenshot, diagram, photo of a subject) read by a vision model: its text copied exactly, then what it shows; the first model of the `vision` role of the models file that answers (network only, unless that model is local) |
 | `history(date, query)` / `history_read(conversation_id)` | the conversations saved by friday (all projects), read only: to come back to one by its day or its subject |
 | `install_package(packages)` | pip install into friday's Python, after the user's approval (network only) |
 | `run_code(language, code, stdin, args, flags, files, timeout)` | compile and run a C, C++, Rust, Go, Java, JavaScript, Python or Bash program in that language's own sandbox: a directory kept for the session (`reset=True` empties it), its own HOME and temporary directory, and its own CPU, file-size and (native code) memory limits; the build log, output, exit code or crash signal come back (not with `--restricted`, unless `--allow-shell`) |

@@ -50,13 +50,31 @@ alias:
 	@echo "Alias friday ajoute a $(RC) : lance 'source $(RC)' ou ouvre un nouveau terminal."
 
 # French voices reading the answers, named in src/speech.py: Piper
-# everywhere (about 75 MB), XTTS too on Apple Silicon (about 2 GB,
-# non-commercial); and Whisper, transcribing /talk (src/listen.py, about
+# everywhere (about 75 MB), Kokoro (about 330 MB) and XTTS (about 2 GB,
+# non-commercial) on Apple Silicon; and Whisper, transcribing /talk (src/listen.py, about
 # 500 MB). friday downloads them itself otherwise, on first use.
 voice:
 	@uv run python -c "from src import listen, speech; \
 		speech.download_voices(); listen.download_model()"
 
+
+# The models of models.json, run on this machine by Ollama: friday then
+# works offline. A name ending in -8k is its base model with an 8192-token
+# context: Ollama's default (4096) cuts friday's prompt, and each doubling
+# costs about 0.8 GB of memory more.
+local:
+	@command -v ollama >/dev/null || brew install ollama
+	@brew services start ollama >/dev/null 2>&1 || true
+	@for model in $$(python3 -c "import json; \
+		print(' '.join(json.load(open('models.json'))['models']['local']))"); do \
+		base=$${model%-8k}; \
+		ollama pull $$base || exit 1; \
+		if [ "$$base" != "$$model" ]; then \
+			printf 'FROM %s\nPARAMETER num_ctx 8192\n' $$base > .Modelfile; \
+			ollama create $$model -f .Modelfile >/dev/null || exit 1; \
+			echo "$$model cree (contexte 8192)"; \
+		fi; \
+	done; rm -f .Modelfile
 
 banner:
 	@printf '\033[1;38;5;118m%s\033[0m\n' '███████╗ ██████╗  ██╗ ██████╗   █████╗  ██╗   ██╗'

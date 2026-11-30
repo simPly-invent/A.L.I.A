@@ -63,14 +63,12 @@ MAX_HISTORY_LISTED = 20
 # read_image: the vision models tried in turn (one without a key, over its
 # quota or answering nothing is skipped), the image formats, and the size
 # an image is reduced to (longest side, in pixels) to save tokens.
-VISION_MODELS = ("gemma4:31b", "gemini-3.5-flash-lite",
-                 "gemini-3.1-flash-lite", "gemini-3.6-flash",
-                 "nvidia/nemotron-3.5-super-vl-120b-a12b")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif",
                   ".tiff"}
 MAX_IMAGE_SIDE = 2048
 MAX_IMAGE_BYTES = 20_000_000
 VISION_TIMEOUT_SECONDS = 60.0
+LOCAL_VISION_TIMEOUT_SECONDS = 300.0
 VISION_PROMPT = (
     "You describe an image to a coding assistant that cannot see it. First "
     "copy every visible text exactly, in reading order: code, errors, logs, "
@@ -341,20 +339,26 @@ def image_url(path: Path) -> str:
 
 
 def describe_image(image: str, prompt: str) -> str:
-    """What the first vision model able to answer says of `image`."""
+    """What the first vision model able to answer says of `image`: the
+    "vision" role of models.json, in order."""
     from llm.registry import spec_for_model
+    from schemas.models_config import ROLES
     failures = []
-    for model in VISION_MODELS:
+    for model in ROLES.get("vision", ()):
         try:
             spec = spec_for_model(model)
         except ValueError:
             continue
         key = os.environ.get(spec.api_key_env, "").split(",")[0].strip()
+        if not key and spec.local:
+            key = "local"
         if not key:
             continue
         try:
             response = httpx.post(
-                spec.api_url, timeout=VISION_TIMEOUT_SECONDS,
+                spec.api_url, timeout=(LOCAL_VISION_TIMEOUT_SECONDS
+                                       if spec.local
+                                       else VISION_TIMEOUT_SECONDS),
                 headers={"Authorization": f"Bearer {key}"},
                 json={"model": model, "messages": [{
                     "role": "user", "content": [
@@ -371,7 +375,8 @@ def describe_image(image: str, prompt: str) -> str:
         failures.append(f"{model}: empty answer")
     return ("Error: no vision model could read the image"
             + (f" ({'; '.join(failures)})" if failures else
-               " (no API key for any of VISION_MODELS)"))
+               " (no vision model with a key in the vision role of "
+               "models.json)"))
 
 
 class MCPServerWorkspace:
@@ -983,8 +988,11 @@ class MCPServerWorkspace:
                      if path.suffix.lower() in CHECKED_SUFFIXES]
             return self._diagnostics(paths[:MAX_CHECKED_FILES])
 
+        from schemas.models_config import ALL_LOCAL
         if self.allow_network:
             self.register_web_tools()
+        # A local vision model reads images offline too.
+        if self.allow_network or ALL_LOCAL:
             self.register_image_tool()
 
         if self.allow_run_code:

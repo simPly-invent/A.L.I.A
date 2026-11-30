@@ -10,6 +10,7 @@ import os
 
 from schemas.models_config import AUTHORIZED_LLM, PROVIDERS, ProviderConfig
 
+from .claude_code import ClaudeCodeProvider, cli_available
 from .provider import OpenAICompatibleProvider
 
 ProviderSpec = ProviderConfig
@@ -28,8 +29,11 @@ def spec_for_model(model: str) -> ProviderSpec:
 
 
 def has_key(provider: ProviderSpec) -> bool:
-    """Return True if `provider` has at least one API key in the env."""
-    return bool(os.environ.get(provider.keys_env)
+    """Return True if `provider` has at least one API key in the env, or
+    needs none (a local server, the claude CLI when installed)."""
+    if provider.cli:
+        return cli_available()
+    return provider.local or bool(os.environ.get(provider.keys_env)
                 or os.environ.get(provider.api_key_env))
 
 
@@ -53,12 +57,20 @@ def default_model() -> str:
 
 def make_llm(
     model: str, api_url: str | None = None
-) -> OpenAICompatibleProvider:
+) -> OpenAICompatibleProvider | ClaudeCodeProvider:
     """Build the provider for `model`; `api_url` overrides its endpoint."""
     provider = spec_for_model(model)
+    if provider.cli:
+        return ClaudeCodeProvider(
+            model=model, api_url=provider.api_url,
+            api_key_env=provider.api_key_env,
+            extra_payload={**provider.extra_payload,
+                           **provider.model_payloads.get(model, {})})
     return OpenAICompatibleProvider(
         model=model,
         api_url=api_url or provider.api_url,
         api_key_env=provider.api_key_env,
-        extra_payload=dict(provider.extra_payload),
+        extra_payload={**provider.extra_payload,
+                       **provider.model_payloads.get(model, {})},
+        needs_key=not provider.local,
     )

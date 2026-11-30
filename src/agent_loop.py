@@ -55,6 +55,7 @@ from schemas.tools.limits import (
     FALLBACK_STATUSES,
     INTERRUPT_POLL_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
+    LOCAL_REQUEST_TIMEOUT_SECONDS,
 )
 from schemas.models_config import AUTHORIZED_LLM, MODEL_RATE_LIMITS
 from schemas.tools.tools_agent import (
@@ -507,6 +508,8 @@ class AgentLoop:
                 elapsed_ms = (time.monotonic() - request_start) * 1000
                 step_in += result.input_tokens
                 step_out += result.output_tokens
+                self.cached_in = getattr(self, "cached_in", 0) + result.cached_tokens
+                self.last_context = result.input_tokens
                 if DEBUG_FALLBACK:
                     show_llm_debug(step, self.conf.model_name,
                                    self.conf.api_url, self.system_prompt,
@@ -559,8 +562,10 @@ class AgentLoop:
         if self.handover:
             prompt += "\n\n" + create_newcontext(self.context, self.task)
         if hasattr(self.conf.llm, "timeout"):
-            self.conf.llm.timeout = min(REQUEST_TIMEOUT_SECONDS,
-                                        self.time_left())
+            cap = (LOCAL_REQUEST_TIMEOUT_SECONDS
+                   if not getattr(self.conf.llm, "needs_key", True)
+                   else REQUEST_TIMEOUT_SECONDS)
+            self.conf.llm.timeout = min(cap, self.time_left())
         llm = self.conf.llm
         max_tokens = self.output_cap(used_out)
         return interruptible(lambda: llm(
