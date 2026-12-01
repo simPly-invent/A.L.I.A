@@ -95,6 +95,14 @@
     "mentor": [
       "claude-code:opus"
     ],
+    "ack": [
+      "claude-code:haiku"
+    ],
+    "complex": [
+      "nvidia/nemotron-3-ultra-550b-a55b",
+      "claude-code:sonnet",
+      "claude-code:opus"
+    ],
     "verdict": [
       "ministral-3:3b-8k"
     ]

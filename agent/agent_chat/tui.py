@@ -14,6 +14,7 @@ changes, the developer's and the agent's, while the conversation goes on.
 from __future__ import annotations
 
 import ctypes
+import os
 import random
 import subprocess
 import threading
@@ -48,6 +49,7 @@ from schemas.tools.limits import (
     WATCH_RETRY_SECONDS,
 )
 from src import journal, latency, listen, speech
+from src.ack import ack_model, write_ack
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
 from src.display_func import clip_lines, farewell, greeting, set_listener
@@ -86,11 +88,13 @@ COMMANDS = [
     ("/agent", "agent Build : lit et modifie les fichiers"),
     ("/chat", "agent Chat : conversation sans outils"),
     ("/intense", "gros projets : plan, aucune limite, auto (on|off)"),
+    ("/adaptive", "Claude selon la tache : haiku, sonnet, opus (on|off)"),
     ("/check", "verification du resultat (on|off)"),
     ("/rewrite", "reformule chaque message court avant envoi (on|off)"),
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
+    ("/tts", "choisir le moteur de voix : kokoro, piper, xtts"),
     ("/voice", "voix on/off/piper/kokoro/xtts : lit les réponses à voix haute, "
                "sauf le code"),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
@@ -158,8 +162,13 @@ HISTORY_SHOWN = 15
 TALK_GREETING = "Comment puis-je vous aider ?"
 TALK_FULL_LEVEL = 0.15
 # A spoken message still unanswered aloud after this long gets a short
-# acknowledgment ("Je regarde."): friday heard.
+# acknowledgment written for it (src/ack.py): friday heard. Ready later,
+# it is still said up to ACK_LATEST_SECONDS after the message; past
+# that, nothing is said.
 ACK_DELAY_SECONDS = 1.2
+ACK_LATEST_SECONDS = 4.0
+# Acknowledgments given to the model, for the next one not to repeat them.
+RECENT_ACKS = 3
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
@@ -403,6 +412,8 @@ class PromptArea(Vertical):
         line.append(name, style=f"bold {color}")
         if session.intense:
             line.append("  INTENSE · AUTO", style=f"bold {WARNING}")
+        if session.adaptive:
+            line.append(f"  ADAPTATIF · {session.level}", style=f"bold {color}")
         if session.confirm_steps:
             line.append("  confirmation", style=WARNING)
         self.query_one(".agentline", Static).update(line)
@@ -709,6 +720,12 @@ class FridayApp(App[None]):
         self.busy = False
         self.turn_thread: int | None = None
         self.turn_started = 0.0
+        # The acknowledgment of the spoken turn, once written and
+        # synthesized, and whether its time came before it was ready.
+        self.ack_command: list[str] | None = None
+        self.ack_due = False
+        # The last acknowledgments said, for the next one to differ.
+        self.recent_acks: list[str] = []
         self.turn_agent = AGENTS[True]
         self.escape_at = 0.0
         self.spinner_frame = 0
@@ -1069,6 +1086,13 @@ class FridayApp(App[None]):
                                 if arg not in ("on", "off") else arg == "on")
             self.notify(intense_info(session))
             self.refresh_status()
+        elif name == "/adaptive":
+            from .__main__ import adaptive_info
+
+            session.set_adaptive(not session.adaptive
+                                 if arg not in ("on", "off") else arg == "on")
+            self.notify(adaptive_info(session))
+            self.refresh_status()
         elif name == "/check":
             if arg in ("on", "off"):
                 session.check_work = arg == "on"
@@ -1121,6 +1145,11 @@ class FridayApp(App[None]):
             self.notify(f"voix : {'on' if session.voice else 'off'}"
                         f" ({engine})" if engine else
                         "voix : aucune synthese vocale (say, espeak)")
+        elif name == "/tts":
+            if arg:
+                self.action_command(f"/voice {arg}")
+            else:
+                self.pick_engine()
         elif name == "/diff":
             self.show_diff(arg or None)
         elif name == "/watch":
@@ -1181,6 +1210,36 @@ class FridayApp(App[None]):
         session.preferred_model = model
         session.rotator.reset_key(session.conf.llm.api_key_env)
         self.refresh_status()
+
+    def pick_engine(self) -> None:
+        """Choose the voice engine in a dialog, the current one marked."""
+        on = self.session.voice
+        current = os.environ.get(speech.ENGINE_ENV, speech.DEFAULT_ENGINE)
+        clips = len(speech.clone_clips())
+        engines = {
+            "kokoro": "Kokoro  voix féminine (siwis), rapide",
+            "piper": "Piper   voix masculine (Pierre), très rapide",
+            "xtts": ("XTTS    voix clonée "
+                     f"({clips} fichier{'s' if clips > 1 else ''}), lente"
+                     if clips else "XTTS    Ana Florence, lente"),
+        }
+        items: list[tuple[str | None, Text]] = [
+            (None, Text("Moteur de voix", style=f"bold {ACCENT}"))]
+        for engine, description in engines.items():
+            label = Text("● " if on and engine == current else "  ",
+                         style=PRIMARY)
+            label.append(description)
+            items.append((engine, label))
+        label = Text("  " if on else "● ", style=PRIMARY)
+        label.append("Voix off")
+        items.append(("off", label))
+
+        def chosen(engine: str | None) -> None:
+            if engine:
+                self.action_command(f"/voice {engine}")
+                self.refresh_status()
+
+        self.push_screen(SelectDialog("Select voice", items), chosen)
 
     def pick_model(self) -> None:
         items: list[tuple[str | None, Text]] = []
@@ -1307,17 +1366,56 @@ class FridayApp(App[None]):
         self.turn_started = started = time.monotonic()
         self.word_offset = random.randrange(len(THINKING_WORDS))
         self.refresh_status()
+        self.ack_command = None
+        self.ack_due = False
         if spoken and self.session.voice:
+            self.prepare_ack(text, started)
             self.set_timer(ACK_DELAY_SECONDS,
                            lambda: self.acknowledge(started))
         self.run_turn(text)
 
+    @work(thread=True, group="ack")
+    def prepare_ack(self, text: str, started: float) -> None:
+        """Have the acknowledgment of `text` written and synthesized, as
+        the turn begun at `started` sends its first request."""
+        session = self.session
+        model = ack_model(session.available_models())
+        if model is None:
+            return
+        phrase, tokens_in, tokens_out = write_ack(
+            model, text, session.history[-2:], self.recent_acks)
+        session.session_in += tokens_in
+        session.session_out += tokens_out
+        command = speech.prepare_ack(phrase) if phrase else None
+        if phrase:
+            self.recent_acks = [*self.recent_acks, phrase][-RECENT_ACKS:]
+        if command is not None:
+            self.call_from_thread(self.ack_ready, command, started)
+
+    def ack_ready(self, command: list[str], started: float) -> None:
+        """The acknowledgment of the turn begun at `started` can be said:
+        at once when its time has come, else when it does."""
+        if self.turn_started != started:
+            return
+        self.ack_command = command
+        if self.ack_due:
+            self.acknowledge(started)
+
     def acknowledge(self, started: float) -> None:
         """Say that the message was heard, when the turn begun at
-        `started` is still running and nothing is said yet."""
-        if (self.busy and self.turn_started == started
+        `started` is still running, nothing is said yet and it is not too
+        late; when its phrase is not ready, it is said once it is."""
+        if not (self.busy and self.turn_started == started
                 and not speech.speaking()):
-            speech.acknowledge()
+            return
+        if time.monotonic() - started > ACK_LATEST_SECONDS:
+            return
+        if self.ack_command is None:
+            self.ack_due = True
+            return
+        command, self.ack_command = self.ack_command, None
+        self.ack_due = False
+        speech.acknowledge(command)
 
     @work(thread=True, exclusive=True, group="turn")
     def run_turn(self, text: str) -> None:

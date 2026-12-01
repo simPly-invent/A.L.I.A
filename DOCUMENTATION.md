@@ -226,7 +226,17 @@ for none (the turn's model then judges alone).
   every requirement, ending with `Answer: [verified] ...`. After
   `CHAT_MAX_CHECKS` (3) checks the answer is shown, flagged as not verified.
 - **Memory.** The turn is compacted to (question, answer, tools used), so a
-  long conversation does not drag old observations along.
+  long conversation does not drag old observations along. Past
+  `history_chars` (60 000 characters, 240 000 in `/intense`) the oldest
+  turns leave the history and are folded into a recap (`src/recap.py`),
+  written in a helper thread once the turn has ended and given to the
+  model at the end of the system prompt, under 4 000 characters: a long
+  conversation keeps its thread at a fixed size. The first available
+  model of the `recap` role writes it, else the turn's own model;
+  `FRIDAY_RECAP_MODEL` names another one, or none when empty (dropped
+  turns are then forgotten). A recap that fails is retried after the
+  next turn; `/clear` drops it, `/resume` writes it once for the turns
+  that no longer fit.
 - **Suggestion.** The answer's last line, `Next: ...`, becomes the prompt's
   suggestion (`→` in the TUI, `>` in plain mode).
 
@@ -280,6 +290,27 @@ never handed over. In `/chat` mode the whole reply is the answer.
   first in the `transcript` role and `opus` is the `mentor`. With the
   CLI listed, friday still counts as local (image tool), and
   a local server down is only warned about.
+- **Model by complexity.** Before the turn's first request the message
+  gets a level (`src/complexity.py`), read at once from its intent and a
+  few patterns, without a model call: `simple` (small talk, a short
+  general question) goes to the `simple` role, else the `fast` one;
+  `complex` (a change with words like refactor, rewrite, implement,
+  architecture, the whole project, a subject to code, a long request or
+  one in three steps or more) goes to the `complex` role, else the first
+  model of `models.json`, even when slow; `normal` keeps the usual
+  choice below. A turn that struggles (two failing steps in a row, a
+  step repeated, steps without progress) climbs once to a stronger
+  model, the next of the `complex` role, with the handover note. A model
+  chosen with `--model-name` or `/model` is never changed, nor in
+  `/intense`; `FRIDAY_ROUTING=off` turns it off.
+- **Adaptive mode.** `/adaptive [on|off]` (or `--adaptive`) gives each
+  level to Claude through the subscription: `claude-code:haiku` for
+  simple requests, `sonnet` for normal ones, `opus` for complex ones, and
+  a struggling turn climbs haiku → sonnet → opus. It applies in
+  `/intense` too, and turning it on drops a model chosen with `/model`.
+  A level whose Claude model is not available (CLI missing, usage limit)
+  keeps the choice above. The TUI's status bar shows `ADAPTATIF ·
+  <level>`.
 - **Which model.** Unless one was chosen (`--model-name`, `/model`),
   each turn starts on the first model of `models.json` that has a key
   and quota, the slow ones last: `llm/speed.py` times every request
@@ -549,10 +580,18 @@ answer text ──► SpeechStream ──► texts ──► produce (thread) �
   piece plays as soon as it is ready, so a short gap may follow it when
   XTTS is slower than the voice.
 - **Acknowledgment.** A spoken message still silent after
-  `ACK_DELAY_SECONDS` (1.2 s, in the TUI) gets a short phrase
-  (`ACK_PHRASES`: "Je regarde.", "Un instant."...), synthesized once per
-  voice after the warm-up into `ACK_DIR` (`~/.cache/friday/ack`). The
-  answer's reading waits for its end.
+  `ACK_DELAY_SECONDS` (1.2 s, in the TUI) gets a short phrase written
+  for it (`src/ack.py`): as the turn starts, the `ack` role
+  (`claude-code:haiku`, about 1.2 s; else `fast`, `voice`, `transcript`;
+  `FRIDAY_ACK_MODEL` names another, empty for none) writes a short
+  spoken reply to the request, 2 to 5 words ("Allez, on lance les
+  tests !", "Oups, on regarde le bug de coupure !"), worded unlike the
+  last three,
+  and the voice synthesizes it into `ACK_DIR` (`~/.cache/friday/ack`).
+  Ready late, it is still said up to `ACK_LATEST_SECONDS` (4 s) after the
+  message, unless the answer is already being read; past that, nothing
+  is said. There is no fixed phrase. The answer's reading waits for its
+  end.
 - **Check.** XTTS sometimes invents syllables or hums after the text.
   Whisper (the model of `/talk`, on the CPU) transcribes the last
   `CHECK_WINDOW_SECONDS` (6 s) of each piece with word timestamps,
@@ -608,16 +647,19 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
 ```
 
 1. **Capture.** `sounddevice` records 16 kHz mono blocks of 30 ms from
-   the Mac's own microphone, or the one `FRIDAY_MIC` names, or else the
-   system's default. Opening a Bluetooth headset's microphone would switch
-   it to its phone profile (24 kHz instead of 48 kHz on AirPods) and make
-   friday's voice sound like a call. The device list is read again at each
-   opening. The panel says "micro en préparation" until real sound comes:
+   the one `FRIDAY_MIC` names, else the Mac's own, else the system's
+   default. The AirPods' microphone is left alone: open, it switches them
+   to their call profile (24 kHz instead of 48 kHz), and friday's voice
+   hisses and crackles in them, even a second after it closes.
+   `FRIDAY_HEADSET_MIC=on` takes it first anyway. The device list is
+   read again at each opening. The panel says "micro en préparation" until real sound comes:
    a microphone still silent after `MIC_READY_SECONDS` (4 s, a headset not
    worn) is replaced by the Mac's own; one that stops sending for
    `MIC_LOST_SECONDS` (1.5 s, disconnected) is replaced at once.
-2. **Voice activity.** A block is speech when louder than `MIN_LEVEL` and
-   `NOISE_RATIO` times the background noise, measured while nobody speaks.
+2. **Voice activity.** A block is speech when louder than `MIN_LEVEL`
+   (0.004: the Mac's microphone hears a quiet room around 0.002, a voice
+   from the desk around 0.005 to 0.02) and `NOISE_RATIO` (3) times the
+   background noise, measured while nobody speaks.
    Speech starts after `START_BLOCKS`, with `PREROLL_SECONDS` kept before
    it; a piece ends after `END_SILENCE_SECONDS` (0.4 s) of silence.
 3. **Transcription.** On Apple Silicon, Whisper runs on the GPU
@@ -627,7 +669,10 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    The audio loop never waits for Whisper. Transcribing the whole message,
    not each piece alone, keeps short words in context.
 4. **Noise.** Before Whisper, the background noise sampled during the last
-   silence is removed (`noisereduce`, stationary). Whisper's hallucinations
+   silence is removed (`noisereduce`, stationary), then the message is
+   brought up to `SPEECH_RMS` (0.08), at most `MAX_GAIN` (10) times
+   louder and never clipped (`louder`): a voice heard from afar is
+   transcribed like a near one. Whisper's hallucinations
    on silence ("Sous-titres réalisés par…") and segments it rates unlikely
    are dropped.
 5. **Sending.** The message is sent after `SEND_SILENCE_SECONDS` (1 s) of
@@ -638,9 +683,7 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    Whisper hears it, is removed. (A spoken "point" cannot be the only
    signal: alone, Whisper hears it as punctuation or another word.)
 6. **Muting.** The microphone is closed while friday thinks, speaks or its
-   voice warms up: she is never cut off, and never hears herself. A Bluetooth headset's microphone is not used by default:
-   open, it switches the headset to its phone profile (24 kHz instead of
-   48 kHz on AirPods).
+   voice warms up: she is never cut off, and never hears herself.
 7. **Spoken turns.** A message sent from `/talk` is spoken
    (`ChatSession.turn(text, spoken=True)`): `VOICE_STYLE` is added to the
    prompt (two to four short spoken sentences, no table or list, code only

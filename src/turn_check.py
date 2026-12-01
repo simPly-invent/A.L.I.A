@@ -43,6 +43,10 @@ TEXT_SUFFIXES = CODE_SUFFIXES | {".txt", ".md", ".json", ".toml", ".cfg",
 # Shell tools whose job read_file does, and better.
 READ_FILE_DOES = re.compile(r"\b(?:pdftotext|unzip|zipinfo)\b")
 STEP_REPORT_FILES = 12
+# A directory holding one of these is a Python project whose tests
+# friday may run; the home directory never is.
+TEST_PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg",
+                      "pytest.ini", "tox.ini", "conftest.py")
 
 
 def is_test_file(path: Path) -> bool:
@@ -77,6 +81,17 @@ def fingerprints(root: Path) -> dict[Path, str]:
         except OSError:
             continue
     return hashes
+
+
+def is_test_project(root: Path) -> bool:
+    """Whether friday may run pytest at `root`: a Python project, not the
+    home directory (pytest there walks into ~/Library and fails)."""
+    try:
+        if root.resolve() == Path.home().resolve():
+            return False
+    except OSError:
+        return False
+    return any((root / name).is_file() for name in TEST_PROJECT_FILES)
 
 
 def read(path: Path) -> str | None:
@@ -144,12 +159,15 @@ class TurnCheck:
         return str(path.relative_to(self.root))
 
     def problems(self, request: str, intent: Intent, answer: str,
-                 run_tests: Callable[[], str | None]) -> list[str]:
+                 run_tests: Callable[[], str | None],
+                 acted: bool = True) -> list[str]:
         """Every way `answer` does not match the facts, as messages for the
         model; `intent` is what `request` asks for. `run_tests` runs the
         project's tests and returns their failing output, "" when they
-        pass, None when they cannot run."""
-        changes = self.changed()
+        pass, None when they cannot run. Without `acted` (the turn wrote
+        nothing and ran nothing), files changed meanwhile were changed by
+        another program, and are not the turn's."""
+        changes = self.changed() if acted else {}
         found: list[str] = []
         if intent.changes and not changes:
             found.append(

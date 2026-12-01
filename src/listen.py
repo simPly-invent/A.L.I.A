@@ -39,12 +39,17 @@ PROMPT = ("Conversation avec Friday, assistante de programmation : Python, "
           "liste, tuple, dictionnaire, classe, fonction, variable, fichier, "
           "Docker, commit, push, API, terminal.")
 # Microphone: FRIDAY_MIC names one (part of its name), otherwise the Mac's
-# own, so that a Bluetooth headset is never switched to its phone profile
-# (its sound would be a call's); else the system's default. A microphone still
+# own, so that Bluetooth earphones stay in their music profile: open, the
+# AirPods' microphone switches them to their call profile (24 kHz instead
+# of 48), and friday's voice hisses and crackles in them.
+# FRIDAY_HEADSET_MIC=on takes the AirPods' first anyway. Else the system's
+# default. A microphone still
 # silent MIC_READY_SECONDS after opening (a headset switching profile, or
 # not worn) is replaced; one sending nothing for MIC_LOST_SECONDS was
 # disconnected, and the choice is made again.
 MIC_ENV = "FRIDAY_MIC"
+HEADSET_MIC_ENV = "FRIDAY_HEADSET_MIC"
+HEADSET_MIC = re.compile(r"airpods", re.IGNORECASE)
 BUILT_IN_MIC = re.compile(r"macbook|imac|built-in|intégré|internal",
                           re.IGNORECASE)
 MIC_READY_SECONDS = 4.0
@@ -52,8 +57,16 @@ MIC_LOST_SECONDS = 1.5
 SAMPLE_RATE = 16000
 BLOCK_SECONDS = 0.03
 # Speech: louder than MIN_LEVEL and NOISE_RATIO times the noise floor.
-MIN_LEVEL = 0.01
+# The Mac's microphone hears a quiet room around 0.002 and a voice
+# spoken normally from the desk around 0.005 to 0.02: at 0.01, one had to
+# raise one's voice.
+MIN_LEVEL = 0.004
 NOISE_RATIO = 3.0
+# Before Whisper, the message is brought up to SPEECH_RMS, at most
+# MAX_GAIN times louder: a voice heard from afar is transcribed as well
+# as a near one.
+SPEECH_RMS = 0.08
+MAX_GAIN = 10.0
 START_BLOCKS = 3  # ~0.1 s
 PREROLL_SECONDS = 0.3
 END_SILENCE_SECONDS = 0.4
@@ -113,7 +126,8 @@ def silent_stderr() -> Iterator[None]:
 
 def microphones(skip: set[str]) -> list[tuple[int, str]]:
     """The input devices to try, best first: the one FRIDAY_MIC names,
-    the Mac's own, the system's default. The device list is read again,
+    the AirPods with FRIDAY_HEADSET_MIC=on, the Mac's own, the system's
+    default. The device list is read again,
     so that a device connected or gone since is seen."""
     import sounddevice
     with silent_stderr():
@@ -125,8 +139,11 @@ def microphones(skip: set[str]) -> list[tuple[int, str]]:
               and device["name"] not in skip]
     wanted = os.environ.get(MIC_ENV, "").lower()
     default = sounddevice.query_devices(kind="input")["name"]
+    headset = os.environ.get(HEADSET_MIC_ENV, "").strip().lower() in (
+        "on", "1", "true", "yes", "oui")
     return sorted(inputs, key=lambda item: (
         not (wanted and wanted in item[1].lower()),
+        not (headset and HEADSET_MIC.search(item[1])),
         not BUILT_IN_MIC.search(item[1]),
         item[1] != default))
 
@@ -196,6 +213,23 @@ def denoised(audio: Any, noise: Any) -> Any:
     return noisereduce.reduce_noise(
         y=audio, sr=SAMPLE_RATE, y_noise=noise, stationary=True,
         prop_decrease=DENOISE).astype(np.float32)
+
+
+def louder(audio: Any) -> Any:
+    """`audio` brought up to SPEECH_RMS (its loud part, not the pauses),
+    at most MAX_GAIN times, never clipped."""
+    if not len(audio):
+        return audio
+    loud = np.abs(audio)
+    loud = audio[loud > np.percentile(loud, 50)]
+    rms = float(np.sqrt(np.mean(loud ** 2))) if len(loud) else 0.0
+    peak = float(np.abs(audio).max())
+    if rms <= 0 or peak <= 0:
+        return audio
+    gain = min(MAX_GAIN, SPEECH_RMS / rms, 0.99 / peak)
+    if gain <= 1:
+        return audio
+    return (audio * gain).astype(np.float32)
 
 
 def transcribe(audio: Any) -> str:
@@ -320,7 +354,7 @@ class Listener:
             while not self.jobs.empty():
                 job = self.jobs.get_nowait()
             message_id, pieces, audio, noise = job
-            text = transcribe(denoised(audio, noise))
+            text = transcribe(louder(denoised(audio, noise)))
             with self.lock:
                 if message_id != self.message_id:
                     continue

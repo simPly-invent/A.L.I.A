@@ -24,7 +24,6 @@ import logging
 import os
 import platform
 import queue
-import random
 import re
 import shutil
 import subprocess
@@ -41,7 +40,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
 
 from . import latency
 
@@ -175,10 +173,8 @@ PAUSE_SECONDS = 0.25
 LONG_PAUSE_SECONDS = 0.5
 SHORT_PAUSE_SECONDS = 0.3
 ASIDE_PAUSE_SECONDS = 0.2
-# Said when the answer is slow to come (acknowledge()), synthesized once
-# per voice into ACK_DIR.
-ACK_PHRASES = ("Je regarde.", "D'accord, je m'en occupe.", "Un instant.",
-               "Je m'en occupe.")
+# Said when the answer is slow to come (acknowledge()): written for each
+# message (src/ack.py), synthesized into ACK_DIR as the turn starts.
 ACK_DIR = Path(os.environ.get("FRIDAY_ACK_DIR",
                               Path.home() / ".cache" / "friday" / "ack"))
 LONG_PAUSE = "\ue000"
@@ -568,7 +564,6 @@ def warm_xtts() -> None:
     except Exception:  # noqa: BLE001
         return
     checker()
-    prepare_acks("xtts")
 
 
 def warm_kokoro() -> None:
@@ -578,15 +573,13 @@ def warm_kokoro() -> None:
         list(synthesize("kokoro", "Bonjour."))
     except Exception:  # noqa: BLE001
         return
-    prepare_acks("kokoro")
 
 
 def warm_piper() -> None:
     try:
         piper_voice()
-    except Exception:  # noqa: BLE001
-        return
-    prepare_acks("piper")
+    except Exception:  # noqa: BLE001, S110
+        pass
 
 
 def ack_file(engine: str, phrase: str) -> Path:
@@ -596,43 +589,41 @@ def ack_file(engine: str, phrase: str) -> Path:
     return ACK_DIR / f"{digest.hexdigest()[:16]}.wav"
 
 
-def prepare_acks(engine: str) -> None:
-    """Synthesize the ACK_PHRASES not yet in ACK_DIR, once per voice."""
-    for phrase in ACK_PHRASES:
-        path = ack_file(engine, phrase)
-        if path.exists():
-            continue
+def prepare_ack(phrase: str) -> list[str] | None:
+    """The command saying `phrase`, its audio synthesized now with the
+    current voice (a neural one writes it into ACK_DIR); None without a
+    voice or when the synthesis fails."""
+    engine = tts_command()
+    if engine is None:
+        return None
+    if engine not in NEURAL:
+        return [engine, *voice_args(engine), phrase]
+    player = audio_player()
+    if player is None:
+        return None
+    path = ack_file(engine, phrase)
+    if not path.exists():
         try:
             parts = [(trimmed(audio, rate) if whole else int16_bytes(audio),
                       rate) for audio, rate, whole
                      in synthesize(engine, phrase)]
         except Exception:  # noqa: BLE001
-            return
+            return None
         if not parts:
-            continue
+            return None
         ACK_DIR.mkdir(parents=True, exist_ok=True)
         partial = path.with_name(path.name + ".part")
         write_wav(partial, parts[0][1],
                   b"".join(frames for frames, _ in parts))
         partial.rename(path)
+    return [str(player), str(path)]
 
 
-def acknowledge() -> bool:
-    """Say one of the ACK_PHRASES, for an answer slow to come: friday heard.
-    False when none is ready or one is being said. stop() cuts it; the
-    answer's reading waits for its end."""
+def acknowledge(command: list[str]) -> bool:
+    """Run `command` (prepare_ack()), for an answer slow to come: friday
+    heard. False when one is being said. stop() cuts it; the answer's
+    reading waits for its end."""
     global _ack
-    engine = tts_command()
-    if engine is None:
-        return False
-    phrase = random.choice(ACK_PHRASES)
-    if engine in NEURAL:
-        path = ack_file(engine, phrase)
-        if not path.exists():
-            return False
-        command = [str(audio_player()), str(path)]
-    else:
-        command = [engine, *voice_args(engine), phrase]
     with _lock:
         if _ack is not None and _ack.poll() is None:
             return False

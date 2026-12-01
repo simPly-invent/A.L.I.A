@@ -54,6 +54,7 @@ HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
 /intense [on|off] gros projets : plan suivi, aucune limite, auto (sans accord)
+/adaptive [on|off] Claude selon la tache : haiku simple, sonnet moyen, opus complexe
 /check [on|off] verifie le resultat contre la demande avant de finir
 /rewrite [on|off] reformule chaque message court avant de l'envoyer
 /confirm [on|off] demande ton accord avant chaque etape de l'agent
@@ -98,6 +99,9 @@ def parse_chat_args() -> argparse.Namespace:
                              "rewriting it first")
     parser.add_argument("--intense", action="store_true",
                         help="start in intense mode, for big projects")
+    parser.add_argument("--adaptive", action="store_true",
+                        help="Claude by task: haiku for simple requests, "
+                             "sonnet for normal ones, opus for complex ones")
     parser.add_argument("--confirm", action="store_true",
                         help="ask before running each step of the agent")
     parser.add_argument("--no-voice", action="store_true",
@@ -201,6 +205,14 @@ def approve_step(code: str) -> str | None:
     return "" if reply.lower() in ("n", "non", "no") else reply
 
 
+def adaptive_info(session: ChatSession) -> str:
+    """What /adaptive says after switching."""
+    if not session.adaptive:
+        return "mode adaptatif : off"
+    return ("mode adaptatif : on (Claude selon la tache : haiku simple, "
+            "sonnet moyen, opus complexe)")
+
+
 def intense_info(session: ChatSession) -> str:
     """What /intense says after switching."""
     if not session.intense:
@@ -226,6 +238,10 @@ def run_command(session: ChatSession, line: str) -> bool:
         session.set_intense(not session.intense if arg not in ("on", "off")
                             else arg == "on")
         print(intense_info(session))
+    elif name == "/adaptive":
+        session.set_adaptive(not session.adaptive
+                             if arg not in ("on", "off") else arg == "on")
+        print(adaptive_info(session))
     elif name == "/check":
         if arg in ("on", "off"):
             session.check_work = arg == "on"
@@ -422,6 +438,8 @@ def main() -> None:
         session.journal = journal.Journal(args.root)
         session.preferred_model = args.model_name
         session.set_intense(args.intense)
+        if args.adaptive:
+            session.set_adaptive(True)
         session.confirm_steps = args.confirm
         session.rewrite = not args.no_rewrite
         session.confirm_commands = not args.allow_shell

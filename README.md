@@ -80,7 +80,7 @@ In the chat:
 | `/disallow command` | remove a command from that list |
 | `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
 | `/voice [on\|off\|piper\|kokoro\|xtts]` | toggle the voice (or set it; `piper`, `kokoro` or `xtts` switches the engine at once and turns the voice on, as `--tts piper|kokoro|xtts` does at launch): reads the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). The default voice is Kokoro-82M's French "siwis" (about 330 MB, Apache 2.0): natural and light, it starts at once. Where Kokoro is not installed, or with `--tts piper` / `/voice piper`, Piper's French "pierre", fast and light. With `--tts xtts` or `/voice xtts`, on Apple Silicon, an XTTS-v2 voice (`XTTS_VOICE` in `src/speech.py`, see `xtts_voices.json`) on the GPU (about 2 GB, non-commercial CPML license): it warms up once, for about a minute, a bar replacing the prompt meanwhile, then stays loaded. `make voice` downloads them; without either, `say` on macOS (Thomas, or `FRIDAY_VOICE`), `espeak` elsewhere |
-| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for about 1 second (`SEND_SILENCE_SECONDS`), 0.6 s after a finished sentence. A spoken general question ("c'est quoi un tuple ?") goes to a quicker model (the `fast` role of the models file, or `FRIDAY_FAST_MODEL`), and a message still unanswered after 1.2 s gets a short "Je regarde.". The answer is short and spoken, written word by word as it is read; saying "au revoir Friday" (or "fin de l'écoute", "stop") ends `/talk`. Typed messages are not affected. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
+| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for about 1 second (`SEND_SILENCE_SECONDS`), 0.6 s after a finished sentence. A spoken general question ("c'est quoi un tuple ?") goes to a quicker model (the `fast` role of the models file, or `FRIDAY_FAST_MODEL`), and a message still unanswered after 1.2 s gets a short reply written for it by haiku ("Allez, on lance les tests !"). The answer is short and spoken, written word by word as it is read; saying "au revoir Friday" (or "fin de l'écoute", "stop") ends `/talk`. Typed messages are not affected. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
 | `/history [word]` | past conversations, newest first, or those containing a word; every exchange is saved in `~/.local/share/friday/history/` |
 | `/resume n` | take back conversation `n` of `/history`: friday gets its context again, and what follows is added to it |
 | `/model [name]`| show or change the model                            |
@@ -122,7 +122,9 @@ on top of `src/agent_loop.py`) that ends when the model writes `Answer:`.
    as not verified. A question that only read files or searched the web ends
    at once, and example code is never run to demonstrate an explanation.
 7. **Memory.** Once a turn ends it is compacted to (question, answer, tools used),
-   so a long conversation does not drag old observations along.
+   so a long conversation does not drag old observations along. The oldest
+   turns that no longer fit are summarized into a short recap the model
+   keeps, instead of being forgotten.
 
 Limits per turn (iterations, tokens, wall time) are in `schemas/tools/limits.py`
 (`CHAT_*`).

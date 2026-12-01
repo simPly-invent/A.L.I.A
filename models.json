@@ -32,6 +32,13 @@
     "mentor": [
       "claude-code:opus"
     ],
+    "ack": [
+      "claude-code:haiku"
+    ],
+    "complex": [
+      "claude-code:sonnet",
+      "claude-code:opus"
+    ],
     "verdict": [
       "qwen3.5:4b-8k",
       "ministral-3:3b-8k"

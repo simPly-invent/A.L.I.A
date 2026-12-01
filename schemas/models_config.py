@@ -95,7 +95,11 @@ class ModelsConfig(BaseModel):
                     "general questions), vision (read_image), voice (code "
                     "and tables said in words), transcript (fixes what Whisper "
                     "heard), mentor (the /watch panel, tried first), verdict (judges "
-                    "whether a message is dumb, before the turn)")
+                    "whether a message is dumb, before the turn), recap "
+                    "(summarizes the turns dropped from the history), simple "
+                    "(easy requests, else fast), complex (hard requests, "
+                    "and the ladder a struggling turn climbs), ack (the "
+                    "phrase said while a spoken request starts)")
 
     @model_validator(mode="after")
     def check_providers_match(self) -> ModelsConfig:
