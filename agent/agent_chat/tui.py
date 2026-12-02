@@ -150,9 +150,12 @@ TALK_STATES = {
     "hearing": ("je t'entends", WARNING),
     "transcribing": ("transcription", PRIMARY),
     "paused": ("friday répond", MUTED),
+    "guarding": ("friday répond · parle pour la couper", MUTED),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
+# Under an answer cut off (Esc Esc, or spoken over in /talk).
+CUT_SHOWN = "coupée : la suite n'a pas été entendue"
 REVEAL_MIN_SECONDS = 0.05
 # A spoken passage is written in this share of its reading time: the text
 # runs a little ahead of the voice.
@@ -741,6 +744,17 @@ class FridayApp(App[None]):
         # A spoken answer being written as it is read (tick_reveal).
         self.turn_spoken = False
         self.reveal = new_reveal()
+        # How far the spoken answer is read (progress): read up to, then
+        # the part playing, up to, since when and for how long.
+        self.read_marks: tuple[int, int, float, float] = (0, 0, 0.0, 0.0)
+        # The running turn was cut off by the user (cut_off): what they
+        # heard of its answer, None when unknown; the message said over
+        # friday, sent once the cut turn ended; whether the message being
+        # said began over her.
+        self.cutting = False
+        self.cut_said: str | None = None
+        self.pending_message: str | None = None
+        self.barge_message = False
         self.main_thread = threading.get_ident()
         # Mentor panel: set to stop its thread; watch_turn_done asks it for
         # the summary of the agent's turn that just ended.
@@ -951,9 +965,12 @@ class FridayApp(App[None]):
         progress = speech.warming()
         talk = self.talk
         if talk is not None:
-            speaking = speech.speaking()
-            # Muted while friday speaks: she is never cut off.
-            talk.paused = progress is not None or speaking or self.busy
+            active = speech.speaking() or self.busy
+            # While friday thinks or speaks, speaking over her cuts her
+            # off (barge_in); FRIDAY_BARGE=off mutes the microphone.
+            barge = listen.barge_enabled()
+            talk.paused = progress is not None or (active and not barge)
+            talk.guarding = active and barge
             if talk.state == "error":
                 self.notify(f"micro : {talk.error}", severity="error")
                 self.set_talk(False)
@@ -972,7 +989,9 @@ class FridayApp(App[None]):
     def talk_view(self, talk: listen.Listener) -> Text:
         """The /talk panel: the reactor beside the state and the
         microphone level, then the transcript and the keys."""
-        state = "paused" if talk.paused else talk.state
+        state = ("paused" if talk.paused else
+                 "guarding" if talk.guarding and not talk.barged else
+                 talk.state)
         label, color = TALK_STATES[state]
         if speech.speaking():
             color = ACCENT
@@ -984,7 +1003,7 @@ class FridayApp(App[None]):
             level.append(f"   {talk.mic}", style=MUTED)
         beside = [Text(label, style=f"bold {color}"), level, Text()]
         view = Text()
-        active = state != "paused" or speech.speaking()
+        active = state not in ("paused", "guarding") or speech.speaking()
         for ray, text in zip(reactor(self.spinner_frame, color, active),
                              beside):
             view.append_text(ray)
@@ -1008,7 +1027,10 @@ class FridayApp(App[None]):
             self.talk_text = ""
             self.talk = listen.Listener(
                 lambda text, finished: self.call_from_thread(
-                    self.heard, text, finished))
+                    self.heard, text, finished),
+                on_barge=lambda text: self.call_from_thread(
+                    self.barge_in, text),
+                echo_text=speech.voiced_text)
             self.talk.start()
             if self.session.voice:
                 speech.speak(f"{greeting()} {TALK_GREETING}")
@@ -1020,22 +1042,85 @@ class FridayApp(App[None]):
     def heard(self, text: str, finished: bool) -> None:
         """The message said so far in /talk, transcribed again after each
         pause; sent once the speaker is silent (finished), or ends it with
-        "point" (taken off)."""
-        if self.talk is None or self.busy:
+        "point" (taken off). Said over friday, it waits for the end of
+        the turn it cut off; only asking her to be quiet, it is not sent.
+        """
+        talk = self.talk
+        if talk is None or (self.busy and not talk.barged):
             return
         message, send = listen.split_send(text)
         self.talk_text = message if send else text
         if send or finished:
             message = message if send else text
             self.talk_text = ""
-            self.talk.clear()
-            if listen.FAREWELL.fullmatch(message):
+            talk.clear()
+            over, self.barge_message = self.barge_message, False
+            if over and listen.HUSH.fullmatch(message):
+                self.notify("friday se tait")
+            elif self.busy:
+                if message and not listen.FILLER.fullmatch(message):
+                    self.pending_message = message
+            elif listen.FAREWELL.fullmatch(message):
                 self.set_talk(False)
                 if self.session.voice:
                     speech.speak(farewell())
                 self.notify(f"écoute : off. {farewell()}")
             elif message and not listen.FILLER.fullmatch(message):
                 self.start_turn(message, spoken=True)
+
+    def barge_in(self, text: str) -> None:
+        """In /talk, the user spoke over friday: she stops, and what they
+        say is the next message."""
+        if self.talk is None:
+            return
+        self.barge_message = True
+        self.talk_text = text
+        self.cut_off()
+        self.refresh_overlay()
+
+    def cut_off(self) -> None:
+        """Stop friday: the turn running and the answer being read. Of a
+        spoken answer, the history keeps only what was heard, marked as
+        cut off (ChatSession.mark_interrupted)."""
+        said = self.heard_answer()
+        if self.busy and self.turn_thread is not None:
+            self.cutting = self.turn_spoken
+            self.cut_said = said
+            speech.stop()
+            interrupt_thread(self.turn_thread)
+            return
+        reading = self.reveal["answer"] is not None and speech.speaking()
+        speech.stop()
+        if not reading:
+            return
+        self.session.mark_interrupted(said)
+        if said is not None:
+            self.reveal["answer"] = said or None
+        self.end_reveal()
+        self.system(Text(CUT_SHOWN, style=MUTED))
+
+    def heard_answer(self) -> str | None:
+        """What the user heard of the spoken answer, up to the word being
+        said; None when the turn's answer is not spoken (it is read on
+        screen)."""
+        if not (self.turn_spoken and self.session.voice
+                and speech.tts_command()):
+            return None
+        text = self.voice.text
+        done, to, since, seconds = self.read_marks
+        share = min((time.monotonic() - since) / max(seconds, 0.01), 1.0)
+        cut = done + int((to - done) * share)
+        if cut >= to:
+            return text[:to].rstrip()
+        space = text.rfind(" ", done, cut)
+        cut = max(done, space)
+        return f"{text[:cut].rstrip()} …" if cut else ""
+
+    def start_pending(self) -> None:
+        """Send the message said over friday, once her turn ended."""
+        message, self.pending_message = self.pending_message, None
+        if message and self.talk is not None and not self.busy:
+            self.start_turn(message, spoken=True)
 
     # -- input ------------------------------------------------------------
 
@@ -1296,11 +1381,12 @@ class FridayApp(App[None]):
         self.exit()
 
     def action_interrupt(self) -> None:
-        if not self.busy or self.turn_thread is None:
+        reading = self.reveal["answer"] is not None and speech.speaking()
+        if not reading and (not self.busy or self.turn_thread is None):
             return
         now = time.monotonic()
         if now - self.escape_at < INTERRUPT_WINDOW_SECONDS:
-            interrupt_thread(self.turn_thread)
+            self.cut_off()
             self.escape_at = 0.0
         else:
             self.escape_at = now
@@ -1355,6 +1441,8 @@ class FridayApp(App[None]):
         self.end_reveal()
         self.turn_spoken = spoken
         self.voice.on_progress = self.progress if spoken else None
+        self.read_marks = (0, 0, 0.0, 0.0)
+        self.cutting, self.cut_said = False, None
         talk = self.talk
         latency.begin(spoken, talk.ended_at if spoken and talk else None)
         latency.mark("sent")
@@ -1441,6 +1529,9 @@ class FridayApp(App[None]):
         meta.append("◈ ", style=color)
         meta.append(name, style=TEXT)
         meta.append(f" · {elapsed:.1f}s", style=MUTED)
+        if self.cutting:
+            self.finish_cut_turn(answer, meta)
+            return
         revealing = (self.turn_spoken and not failed
                      and self.session.voice and speech.tts_command())
         if failed:
@@ -1453,12 +1544,31 @@ class FridayApp(App[None]):
         if not revealing:
             self.add(Static(meta, classes="meta"))
         self.refresh_status()
+        self.start_pending()
+
+    def finish_cut_turn(self, answer: str, meta: Text) -> None:
+        """End of a spoken turn cut off by the user: what they heard of
+        its answer stays, on screen and in the history."""
+        said, failed = self.cut_said, answer.startswith(ERROR_PREFIXES)
+        self.cutting, self.cut_said = False, None
+        self.session.mark_interrupted(said)
+        self.end_reveal()
+        shown = said if said is not None else ("" if failed else answer)
+        if shown:
+            self.add(Markdown(shown, classes="assistant"))
+        self.system(Text(CUT_SHOWN, style=MUTED))
+        self.voice.done(answer, True)
+        self.add(Static(meta, classes="meta"))
+        self.refresh_status()
+        self.start_pending()
 
     # -- spoken answer, written as it is read -----------------------------
 
     def progress(self, read_to: int, seconds: float) -> None:
         """From the speech thread: the answer is read up to `read_to` in
-        `seconds`."""
+        `seconds`; read_marks keep where the voice is, for cut_off."""
+        self.read_marks = (self.read_marks[1], read_to, time.monotonic(),
+                           seconds)
         self.call_from_thread(self.reveal_to, read_to, seconds)
 
     def reveal_to(self, read_to: int, seconds: float) -> None:

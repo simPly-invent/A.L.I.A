@@ -9,9 +9,12 @@ QUICK_SEND_SILENCE_SECONDS when the text heard ends a sentence: a spoken
 "point" cannot be the signal, Whisper hears it as punctuation or as
 another word. Then clear() starts the next message. On Apple Silicon,
 Whisper runs on the GPU (mlx-whisper), several times faster than on the
-CPU; FRIDAY_STT=faster keeps faster-whisper. While
-paused (friday thinking or speaking) the microphone is ignored, so that
-friday never hears itself. Each piece is cleaned of the background noise
+CPU; FRIDAY_STT=faster keeps faster-whisper. While friday thinks or
+speaks, the microphone is "guarding": only a voice clearly louder than
+usual, held for BARGE_SECONDS, that Whisper hears as words friday is not
+saying herself (her echo), cuts her off (on_barge); what follows is the
+next message. FRIDAY_BARGE=off mutes the microphone instead, so that
+friday is never cut off. Each piece is cleaned of the background noise
 (fan, keyboard, room) before Whisper hears it, keeping the voice.
 """
 from __future__ import annotations
@@ -22,6 +25,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import cache
@@ -104,6 +108,27 @@ FAREWELL = re.compile(
     r"\W*(?:(?:bon|bien|alors)\W+)?(?:au revoir|bonne nuit|bye|salut|à plus"
     r"|fin de l'écoute|arr[êe]te (?:l'écoute|d'écouter)|stop)"
     rf"(?:\W+{NAME})?(?:\W+merci(?:\W+{NAME})?)?\W*", re.IGNORECASE)
+# A message that only asks friday to be quiet, said over her: she stops,
+# and no turn starts.
+HUSH = re.compile(
+    r"\W*(?:(?:non|ok|bon|oh|eh)\W+)?(?:stop|attends?|attendez|chut"
+    r"|tais[- ]toi|silence|pause|arr[êe]te(?:[- ]toi)?|c'est bon"
+    r"|ça suffit|ça va|ok|okay|d'accord|merci)"
+    rf"(?:\W+{NAME})?(?:\W+(?:stop|merci|chut))?\W*", re.IGNORECASE)
+# Cutting friday off (barge-in). Her voice reaches the microphone through
+# the Mac's speakers: guarding, speech must be BARGE_LEVEL times louder
+# than MIN_LEVEL, and last BARGE_SECONDS before Whisper hears it, again
+# every BARGE_RECHECK_SECONDS of speech; heard words found for
+# ECHO_SHARE of them in what friday says are her echo.
+BARGE_ENV = "FRIDAY_BARGE"
+BARGE_LEVEL = 2.5
+BARGE_SECONDS = 0.5
+BARGE_RECHECK_SECONDS = 1.0
+ECHO_SHARE = 0.6
+ECHO_MIN_LETTERS = 3
+# ECHO_RUN words in a row, in the order friday said them, are her voice
+# heard through the speakers: taken out of what the user says over her.
+ECHO_RUN = 3
 # A trailing "point" or "point final" also sends the message.
 SEND_WORD = re.compile(r"[\s,.;:!?…-]*\bpoint(?:\s+final)?\W*$",
                        re.IGNORECASE)
@@ -232,7 +257,73 @@ def louder(audio: Any) -> Any:
     return (audio * gain).astype(np.float32)
 
 
+def barge_enabled() -> bool:
+    """Whether friday can be cut off by speaking over her (BARGE_ENV)."""
+    return os.environ.get(BARGE_ENV, "on").strip().lower() not in (
+        "off", "0", "false", "no", "non")
+
+
+def echo_words(text: str) -> list[str]:
+    """The words of `text` that tell an echo, lowercase and unaccented."""
+    plain = unicodedata.normalize("NFKD", text.lower())
+    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    return [word for word in re.findall(r"\w+", plain)
+            if len(word) >= ECHO_MIN_LETTERS]
+
+
+def plain_word(word: str) -> str:
+    """`word` lowercase and unaccented."""
+    plain = unicodedata.normalize("NFKD", word.lower())
+    return "".join(char for char in plain if not unicodedata.combining(char))
+
+
+def strip_echo(heard: str, said: str) -> str:
+    """`heard` without friday's own voice: every run of ECHO_RUN words or
+    more found, in the same order, in what she said (`said`)."""
+    tokens = list(re.finditer(r"\w+", heard))
+    words = [plain_word(token.group()) for token in tokens]
+    spoken = [plain_word(word) for word in re.findall(r"\w+", said)]
+    if len(words) < ECHO_RUN or len(spoken) < ECHO_RUN:
+        return heard
+    runs = {tuple(spoken[i:i + ECHO_RUN])
+            for i in range(len(spoken) - ECHO_RUN + 1)}
+    echoed = [False] * len(words)
+    for i in range(len(words) - ECHO_RUN + 1):
+        if tuple(words[i:i + ECHO_RUN]) in runs:
+            echoed[i:i + ECHO_RUN] = [True] * ECHO_RUN
+    if not any(echoed):
+        return heard
+    kept, start = [], 0
+    for token, echo in zip(tokens, echoed):
+        if echo:
+            kept.append(heard[start:token.start()])
+            start = token.end()
+    kept.append(heard[start:])
+    text = re.sub(r"\s+", " ", "".join(kept))
+    text = re.sub(r"\s+([,.;:!?…])", r"\1", text)
+    return re.sub(r"^[\s,.;:!?…-]+", "", text).strip()
+
+
+def echoes(heard: str, said: str) -> bool:
+    """Whether `heard` is friday's own voice saying `said`."""
+    words = echo_words(heard)
+    if not words:
+        return False
+    known = set(echo_words(said))
+    return sum(word in known for word in words) >= ECHO_SHARE * len(words)
+
+
+# Whisper hears one piece at a time: the barge-in check and the message's
+# transcription may ask at once.
+_whisper_lock = threading.Lock()
+
+
 def transcribe(audio: Any) -> str:
+    with _whisper_lock:
+        return transcribe_now(audio)
+
+
+def transcribe_now(audio: Any) -> str:
     if use_mlx():
         import mlx_whisper
         result = mlx_whisper.transcribe(
@@ -269,10 +360,23 @@ class Listener:
     whether the message is finished: silent for send_silence() and
     transcribed up to its last piece. `state` is "loading", "listening",
     "hearing", "transcribing", "paused" or "error" (then `error` says
-    why), `level` the loudness."""
+    why), `level` the loudness.
 
-    def __init__(self, on_text: Callable[[str, bool], None]) -> None:
+    `guarding` is set while friday thinks or speaks: speech then only
+    counts once it cuts her off, on_barge getting what Whisper heard
+    (`barged` until guarding ends); `echo_text` gives what she says, to
+    tell her own voice from the user's."""
+
+    def __init__(self, on_text: Callable[[str, bool], None],
+                 on_barge: Callable[[str], None] | None = None,
+                 echo_text: Callable[[], str] | None = None) -> None:
         self.on_text = on_text
+        self.on_barge = on_barge
+        self.echo_text = echo_text
+        self.guarding = False
+        self.barged = False
+        # The message began over friday: her voice is taken out of it.
+        self.over_echo = False
         self.paused = False
         self.state = "loading"
         self.level = 0.0
@@ -355,6 +459,8 @@ class Listener:
                 job = self.jobs.get_nowait()
             message_id, pieces, audio, noise = job
             text = transcribe(louder(denoised(audio, noise)))
+            if self.over_echo and self.echo_text is not None:
+                text = strip_echo(text, self.echo_text())
             with self.lock:
                 if message_id != self.message_id:
                     continue
@@ -362,11 +468,30 @@ class Listener:
             if text and not self.paused:
                 self.on_text(text, False)
 
+    def barge(self, piece: list[Any], quiet: list[Any]) -> bool:
+        """Whether `piece`, said while guarding, cuts friday off: words,
+        not a hesitation nor her echo. Then on_barge gets them."""
+        if self.on_barge is None:
+            return False
+        sample = np.concatenate(quiet) if quiet else np.zeros(0)
+        text = transcribe(louder(denoised(np.concatenate(piece), sample)))
+        said = self.echo_text() if self.echo_text is not None else ""
+        if said:
+            text = strip_echo(text, said)
+        if not text or FILLER.fullmatch(text):
+            return False
+        if said and echoes(text, said):
+            return False
+        self.barged = self.over_echo = True
+        self.on_barge(text)
+        return True
+
     def new_message(self) -> None:
         with self.lock:
             self.message_id += 1
             self.pieces = 0
             self.heard = (0, "")
+            self.over_echo = False
 
     def listen(self) -> None:
         """Cut the audio into pieces of speech; hand the message they make
@@ -383,6 +508,8 @@ class Listener:
         loud = silent = 0
         waited = 0               # silent blocks since the last piece
         opened = heard = time.monotonic()
+        guarded = False          # guarding at the previous block
+        check_at = BARGE_SECONDS  # speech heard when Whisper checks
         while not self.stopping.is_set():
             try:
                 data = self.blocks.get(timeout=0.2)
@@ -398,6 +525,14 @@ class Listener:
                     self.new_message()
                 self.state, self.level = "paused", 0.0
                 return
+            if not self.guarding:
+                self.barged = False
+            guard = self.guarding and not self.barged
+            if guard and not guarded:
+                # Friday speaks: the message being said, if any, is over.
+                message, piece, loud = [], [], 0
+                self.new_message()
+            guarded = guard
             if time.monotonic() - heard > MIC_LOST_SECONDS:
                 return
             if data is None:
@@ -411,7 +546,8 @@ class Listener:
                 self.state = "listening"
             level = float(np.sqrt(np.mean(data ** 2)))
             self.level = level
-            threshold = max(MIN_LEVEL, noise * NOISE_RATIO)
+            threshold = max(MIN_LEVEL * (BARGE_LEVEL if guard else 1.0),
+                            noise * NOISE_RATIO)
             speech = level > threshold
             if not piece:
                 if not speech:
@@ -432,12 +568,20 @@ class Listener:
                     self.new_message()
                 if loud >= START_BLOCKS:
                     piece, preroll, silent = preroll, [], 0
+                    check_at = BARGE_SECONDS
                     self.state = "hearing"
                 continue
             piece.append(data)
             silent = 0 if speech else silent + 1
+            if guard and (len(piece) - silent) * block >= check_at:
+                check_at += BARGE_RECHECK_SECONDS
+                guard = not self.barge(piece, quiet)
+                guarded = guard
             if (silent * block < END_SILENCE_SECONDS
                     and len(piece) * block < MAX_PIECE_SECONDS):
+                continue
+            if guard:  # not the user, or not over friday: dropped
+                piece, loud = [], 0
                 continue
             spoken = (len(piece) - silent) * block
             audio, piece, loud = np.concatenate(piece), [], 0

@@ -682,8 +682,24 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    piece. A trailing "point" or "point final", when
    Whisper hears it, is removed. (A spoken "point" cannot be the only
    signal: alone, Whisper hears it as punctuation or another word.)
-6. **Muting.** The microphone is closed while friday thinks, speaks or its
-   voice warms up: she is never cut off, and never hears herself.
+6. **Cutting friday off.** While she thinks or speaks, the microphone is
+   "guarding" (`Listener.guarding`): speech must be `BARGE_LEVEL` (2.5)
+   times louder than `MIN_LEVEL` and last `BARGE_SECONDS` (0.5 s), then
+   Whisper hears it (again every `BARGE_RECHECK_SECONDS` of speech). Words
+   found for `ECHO_SHARE` (60 %) of them in what she says lately
+   (`speech.voiced_text()`) are her own voice through the speakers, and a
+   hesitation is ignored; anything else cuts her off (`FridayApp.cut_off`):
+   the voice stops, the running turn is interrupted, and what is said goes
+   on as the next message, sent once the cut turn has ended. A message that
+   only asks her to be quiet ("stop", "attends", "chut", `HUSH`) starts no
+   turn. Esc Esc does the same, during the turn or the reading. From the
+   voice's progress (`read_marks`), the TUI knows what was heard, up to the
+   word being said: the history keeps only that, followed by `CUT_NOTE`
+   (`ChatSession.mark_interrupted`), and the next message is told
+   (`CUT_PREFIX`), so friday picks up from where she stopped. A typed turn
+   interrupted keeps what was written of its answer. The microphone is
+   closed only while the voice warms up; `FRIDAY_BARGE=off` closes it
+   while she thinks or speaks too, and she is never cut off.
 7. **Spoken turns.** A message sent from `/talk` is spoken
    (`ChatSession.turn(text, spoken=True)`): `VOICE_STYLE` is added to the
    prompt (two to four short spoken sentences, no table or list, code only

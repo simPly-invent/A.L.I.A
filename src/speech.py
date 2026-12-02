@@ -34,6 +34,7 @@ import time
 import unicodedata
 import warnings
 import wave
+from collections import deque
 from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
@@ -264,6 +265,14 @@ _generation = 0
 _reading = 0
 # The reading of the turn's answer: its first sound is timed (latency).
 _timed_generation = -1
+# The last texts given to the voice, acknowledgments included: what the
+# microphone hears of them is friday's echo, not the user (src/listen.py).
+_voiced: deque[str] = deque(maxlen=40)
+
+
+def voiced_text() -> str:
+    """What friday said or is saying lately (voiced)."""
+    return " ".join(list(_voiced))
 
 
 ENGINES = ("piper", "xtts", "kokoro")
@@ -601,6 +610,7 @@ def prepare_ack(phrase: str) -> list[str] | None:
     player = audio_player()
     if player is None:
         return None
+    _voiced.append(phrase)
     path = ack_file(engine, phrase)
     if not path.exists():
         try:
@@ -1443,6 +1453,7 @@ class SpeechStream:
             said = TAG.sub("", self.raw[:self.line_start])
             spoken = spoken_text(self.rewrite(said, rest) or "")
         if spoken and self.generation == _generation:
+            _voiced.append(spoken)
             self.texts.put((spoken, end))
         else:
             self.held, self.rewrite = False, None
@@ -1498,6 +1509,8 @@ class SpeechStream:
         is queued empty, so that it is shown at once, not read."""
         if not re.search(r"\w", PAUSE_MARKS.sub("", text)):
             text = ""
+        if text:
+            _voiced.append(text)
         self.texts.put((text, read_to))
 
 
@@ -1515,6 +1528,8 @@ class AnswerVoice:
         self.stream: SpeechStream | None = None
         # Set for a spoken turn: how far the answer is read (SpeechStream).
         self.on_progress: Progress | None = None
+        # The text being read: on_progress positions point into it.
+        self.text = ""
 
     def heard(self, text: str | None) -> None:
         if not self.enabled():
@@ -1523,10 +1538,13 @@ class AnswerVoice:
             if self.stream is not None:
                 stop()
             self.stream = None
+            self.text = ""
             return
         if self.stream is None:
+            self.text = ""
             self.stream = SpeechStream(self.on_progress, timed=True,
                                        rewrite=self.rewrite)
+        self.text += text
         self.stream.feed(text)
 
     def done(self, answer: str, failed: bool) -> None:
@@ -1537,6 +1555,7 @@ class AnswerVoice:
         elif stream is not None:
             stream.finish()
         else:
+            self.text = answer
             speak(answer, self.on_progress, timed=True, rewrite=self.rewrite)
 
 
