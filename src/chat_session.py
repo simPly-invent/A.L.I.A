@@ -9,6 +9,7 @@ so a long conversation does not drag every old observation along.
 
 from __future__ import annotations
 
+import ast
 import itertools
 import os
 import re
@@ -152,6 +153,10 @@ READ_TOOLS = frozenset({
     "read_file", "list_files", "search_code", "get_diff", "session_diff",
     "diagnostics", "web_search", "fetch_url", "read_image", "history",
     "history_read"})
+EMPTY_CODE_MESSAGE = (
+    "Not run: your ```py block was empty. Put the call itself inside the "
+    "block, e.g.\n```py\nprint(read_file(\"main.py\"))\n```"
+)
 DIRECT_ONLY_MESSAGE = (
     "Not run. This turn only reads, and its steps run without the "
     "sandbox: a step may only call reading tools with literal arguments, "
@@ -324,10 +329,34 @@ def answer_text(text: str) -> str | None:
 
 def misplaced_step(answer: str, tool_names: list[str]) -> bool:
     """A step written after "Answer:", as small models do: a code block
-    calling one of the tools. It is run, not shown."""
+    calling one of the tools, an empty one (only `<python>` tags), or a
+    Thought line. It is run, not shown."""
+    if any(read_label(line, "Thought") is not None
+           for line in answer.splitlines()):
+        return True
     extracted = extract_code(answer)
     return (extracted is not None
-            and bool(tool_calls(extracted.code, tool_names)))
+            and (not extracted.code.strip()
+                 or bool(tool_calls(extracted.code, tool_names))))
+
+
+def thought_call(text: str, tool_names: list[str]) -> str | None:
+    """A tool call written on the Thought line instead of in the code
+    block, as small models do ("Thought: read_file(\"a.py\")"), when it
+    is a single valid call to one of the tools."""
+    for line in text.splitlines():
+        rest = read_label(line, "Thought")
+        if not rest:
+            continue
+        rest = rest.strip().strip("`")
+        try:
+            node = ast.parse(rest, mode="eval").body
+        except SyntaxError:
+            continue
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in tool_names):
+            return rest
+    return None
 
 
 def tag_verified(answer: str) -> str:
@@ -738,6 +767,13 @@ class ChatSession(AgentLoop):
         extracted = extract_code(text)
         if extracted is None:
             return super().execute(text)
+        if not extracted.code.strip():
+            call = thought_call(text, self.tool_names)
+            if call is None:
+                return "", EMPTY_CODE_MESSAGE, None
+            text = f"```py\nprint({call})\n```"
+            extracted = extract_code(text)
+            assert extracted is not None
         if self.read_only:
             return self.read_directly(extracted.code)
         if self.profile.auto_approve:
