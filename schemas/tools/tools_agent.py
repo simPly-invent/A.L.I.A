@@ -250,8 +250,10 @@ def split_blocks(text: str) -> list[Block]:
     return blocks
 
 
-def repair_notes(block: Block, total: int) -> list[str]:
-    """Explain every liberty taken to read `block` as Python."""
+def repair_notes(block: Block, total: int,
+                 joined: bool = False) -> list[str]:
+    """Explain every liberty taken to read `block` as Python; `joined`
+    when the `total` blocks were run together."""
     notes = []
     if not block.closed:
         notes.append("Your code block was not closed; everything after "
@@ -262,7 +264,11 @@ def repair_notes(block: Block, total: int) -> list[str]:
     if block.skipped_fence:
         notes.append("A ``` inside your code block was read as part of the "
                      "code, not as its end.")
-    if total > 1:
+    if total > 1 and joined:
+        notes.append(f"Your answer held {total} code blocks; they were run "
+                     "in order, as one step. Send exactly one block per "
+                     "step.")
+    elif total > 1:
         notes.append(f"Your answer held {total} code blocks; only the last "
                      "one was run. Send exactly one block per step.")
     return notes
@@ -275,8 +281,19 @@ def extract_python_block(text: str) -> ExtractedCode | None:
               if block.lang in PYTHON_FENCE_LANGS and block.code.strip()]
     if python:
         block = python[-1]
-        notes = repair_notes(block, len(python))
         code = block.code.strip("\n")
+        # Small models split one step into blocks (write, then run): they
+        # run in order, unless one repeats another or they do not parse
+        # together (a corrected copy, a fragment).
+        codes = [b.code.strip("\n") for b in python]
+        joined = "\n".join(codes)
+        together = (len(codes) > 1 and len(set(codes)) == len(codes)
+                    and not any(TAGGED_CODE.fullmatch(c.strip())
+                                for c in codes)
+                    and is_valid_python(joined))
+        if together:
+            code = joined
+        notes = repair_notes(block, len(python), together)
         tagged = TAGGED_CODE.fullmatch(code.strip())
         if tagged is not None:
             code = tagged.group(2)

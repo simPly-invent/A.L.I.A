@@ -1,7 +1,7 @@
-"""Full-screen interface of alia: a holographic HUD, cyan on night blue.
+"""Full-screen interface of friday: a holographic HUD, cyan on night blue.
 
 A home screen (the arc reactor, the name, the prompt) turns into a session
-view on the first message: a frame titled A.L.I.A with its live state
+view on the first message: a frame titled F.R.I.D.A.Y with its live state
 (online, thinking, speaking, listening), the session title and tokens, the
 conversation, the prompt box, and a footer with the project, the provider
 and the voice. Tab switches agent (Build = tools, Chat = no tools), Ctrl+P
@@ -14,6 +14,7 @@ changes, the developer's and the agent's, while the conversation goes on.
 from __future__ import annotations
 
 import ctypes
+import os
 import random
 import subprocess
 import threading
@@ -38,7 +39,7 @@ from textual.widgets.option_list import Option
 
 from llm import PROVIDERS, make_llm, spec_for_model
 from llm.registry import has_key
-from schemas.models_config import AUTHORIZED_LLM
+from schemas.models_config import AUTHORIZED_LLM, ROLES
 from schemas.tools.limits import (
     WATCH_COOLDOWN_SECONDS,
     WATCH_MAX_MODELS,
@@ -47,10 +48,12 @@ from schemas.tools.limits import (
     WATCH_QUIET_SECONDS,
     WATCH_RETRY_SECONDS,
 )
-from src import journal, listen, speech
+from src import journal, latency, listen, speech
+from src.ack import ack_model, write_ack
 from src.agent_loop import provider_name
 from src.chat_session import ChatSession, tool_calls
-from src.display_func import clip_lines, set_listener
+from src.display_func import clip_lines, farewell, greeting, set_listener
+from src.voice_rewrite import rewriter
 from src.watcher import RepoWatcher, review
 
 VERSION = "0.1.0"
@@ -75,7 +78,7 @@ AGENTS = {True: ("Build", PRIMARY), False: ("Chat", ACCENT)}
 
 # The arc reactor: rays around a core, three lines.
 REACTOR = (" ╲ │ ╱ ", "──", " ◉ ", "──", " ╱ │ ╲ ")
-NAME = "A · L · I · A"
+NAME = "F · R · I · D · A · Y"
 MOTTO = "assistante logicielle intelligente et attentive"
 
 COMMANDS = [
@@ -84,26 +87,35 @@ COMMANDS = [
     ("/model_name", "affiche le modele utilise"),
     ("/agent", "agent Build : lit et modifie les fichiers"),
     ("/chat", "agent Chat : conversation sans outils"),
+    ("/intense", "gros projets : plan, aucune limite, auto (on|off)"),
+    ("/adaptive", "Claude selon la tache : haiku, sonnet, opus (on|off)"),
     ("/check", "verification du resultat (on|off)"),
+    ("/rewrite", "reformule chaque message court avant envoi (on|off)"),
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
-    ("/voice", "voix on/off : lit les réponses à voix haute, sauf le code"),
+    ("/tts", ("choisir le moteur de voix : kokoro, piper, xtts, pocket, "
+              "supertonic")),
+    ("/voice", ("voix on/off/piper/kokoro/xtts/pocket/supertonic : lit les "
+                "réponses à voix haute, sauf le code")),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
-    ("/diff", "ce que alia a modifie depuis le lancement"),
+    ("/diff", "ce que friday a modifie depuis le lancement"),
     ("/watch", "mentor : commente tes modifications en direct (on|off)"),
     ("/talk", "conversation au micro, reponse quand tu te tais (on|off)"),
+    ("/ptt", "push-to-talk : /talk ecoute tant qu'espace est tenu (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
     ("/history", "conversations passees, ou celles contenant un mot"),
     ("/resume", "reprend la conversation n de /history"),
     ("/keys", "rotation des cles API par provider"),
     ("/tokens", "tokens consommes et taille de l'historique"),
     ("/bench", "rate limits par modele et modeles encore valides"),
+    ("/latence", "temps de reponse des derniers tours, etape par etape"),
     ("/help", "liste des commandes"),
     ("/exit", "quitter"),
 ]
-ALIASES = {"/clear": "/new", "/quit": "/exit", "/model": "/models"}
+ALIASES = {"/clear": "/new", "/quit": "/exit", "/model": "/models",
+           "/latency": "/latence"}
 
 PLACEHOLDERS = [
     'Ask anything... "Ajoute des tests pour le parser"',
@@ -115,7 +127,7 @@ TIPS = [
     ("Tab", " pour basculer entre les agents Build et Chat"),
     ("Ctrl+P", " ouvre la palette de commandes"),
     ("/models", " pour changer de modele"),
-    ("/diff", " montre ce que alia a modifie"),
+    ("/diff", " montre ce que friday a modifie"),
     ("Shift+Enter", " ou Ctrl+J insere une nouvelle ligne"),
     ("Esc Esc", " interrompt le tour en cours"),
     ("Ctrl+W", " ouvre le mentor qui commente tes modifications"),
@@ -139,21 +151,37 @@ TALK_STATES = {
     "listening": ("j'écoute", SUCCESS),
     "hearing": ("je t'entends", WARNING),
     "transcribing": ("transcription", PRIMARY),
-    "paused": ("alia répond", MUTED),
-    "interruptible": ("alia parle, parle pour l'interrompre", ACCENT),
+    "paused": ("friday répond", MUTED),
+    "guarding": ("friday répond · parle pour la couper", MUTED),
+    "waiting": ("espace pour parler", MUTED),
+    "pushing": ("friday répond · espace pour la couper", MUTED),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
+# Push-to-talk: the terminal sends no key release, only the key again
+# while it is held (key repeat). Two spaces closer than this are a key
+# held; none for this long after, it was let go. A space alone, after
+# the one that opened the microphone, closes it (a tap: press to speak,
+# press again to send).
+PTT_REPEAT_SECONDS = 0.3
+# Under an answer cut off (Esc Esc, or spoken over in /talk).
+CUT_SHOWN = "coupée : la suite n'a pas été entendue"
 REVEAL_MIN_SECONDS = 0.05
 # A spoken passage is written in this share of its reading time: the text
 # runs a little ahead of the voice.
 REVEAL_PACE = 0.85
 HISTORY_SHOWN = 15
-# Spoken when /talk starts.
-TALK_GREETING = "Bonjour monsieur, comment puis-je vous aider aujourd'hui ?"
-# Spoken when /talk ends on a farewell ("Au revoir Alia").
-TALK_FAREWELL = "Au revoir, monsieur."
+# Spoken when /talk starts, after the greeting of the time of day.
+TALK_GREETING = "Comment puis-je vous aider ?"
 TALK_FULL_LEVEL = 0.15
+# A spoken message still unanswered aloud after this long gets a short
+# acknowledgment written for it (src/ack.py): friday heard. Ready later,
+# it is still said up to ACK_LATEST_SECONDS after the message; past
+# that, nothing is said.
+ACK_DELAY_SECONDS = 1.2
+ACK_LATEST_SECONDS = 4.0
+# Acknowledgments given to the model, for the next one not to repeat them.
+RECENT_ACKS = 3
 # Shown next to the spinner while the turn runs, one every WORD_SECONDS.
 THINKING_WORDS = [
     "Marinating", "Reflexion", "Cooking", "Solving", "Pondering",
@@ -195,7 +223,8 @@ def logo() -> Text:
         text.append_text(line)
         text.append("\n")
     text.append(f"\n{NAME}\n", style=f"bold {PRIMARY}")
-    text.append(f"─── {MOTTO} ───", style=MUTED)
+    text.append(f"─── {MOTTO} ───\n\n", style=MUTED)
+    text.append(greeting(), style=TEXT)
     return text
 
 
@@ -236,7 +265,7 @@ def voice_name(enabled: bool) -> str:
     engine = speech.tts_command() if enabled else None
     if engine is None:
         return "off"
-    return {"xtts": speech.XTTS_VOICE, "piper": "Pierre"}.get(engine, engine)
+    return {"xtts": speech.xtts_voice(), "piper": "Pierre"}.get(engine, engine)
 
 
 def project_location(root: Path) -> str:
@@ -284,9 +313,17 @@ class PromptInput(TextArea):
         self.area = area
         self.history_index: int | None = None
 
+    def check_consume_key(self, key: str, character: str | None) -> bool:
+        """Space is left to the app's push_talk binding in /ptt: Textual
+        drops any binding whose key the focused text area would type,
+        priority or not."""
+        if key == "space" and self.app.check_action("push_talk", ()):
+            return False
+        return super().check_consume_key(key, character)
+
     async def _on_key(self, event: events.Key) -> None:
         area = self.area
-        app: AliaApp = self.app  # type: ignore[assignment]
+        app: FridayApp = self.app  # type: ignore[assignment]
         key = event.key
         handled = True
         if area.completing and key in ("up", "down"):
@@ -389,11 +426,15 @@ class PromptArea(Vertical):
         load.update(bar)
 
     def refresh_status(self) -> None:
-        app: AliaApp = self.app  # type: ignore[assignment]
+        app: FridayApp = self.app  # type: ignore[assignment]
         session = app.session
         name, color = AGENTS[session.use_tools]
         line = Text()
         line.append(name, style=f"bold {color}")
+        if session.intense:
+            line.append("  INTENSE · AUTO", style=f"bold {WARNING}")
+        if session.adaptive:
+            line.append(f"  ADAPTATIF · {session.level}", style=f"bold {color}")
         if session.confirm_steps:
             line.append("  confirmation", style=WARNING)
         self.query_one(".agentline", Static).update(line)
@@ -597,8 +638,8 @@ class WatchPanel(Vertical):
         notes.scroll_end(animate=False)
 
 
-class AliaApp(App[None]):
-    """The alia TUI."""
+class FridayApp(App[None]):
+    """The friday TUI."""
 
     CSS = f"""
     Screen {{ background: {BACKGROUND}; color: {TEXT}; layers: base; }}
@@ -691,6 +732,7 @@ class AliaApp(App[None]):
         Binding("ctrl+n", "command('/new')", show=False),
         Binding("ctrl+w", "toggle_watch", show=False, priority=True),
         Binding("ctrl+t", "command('/talk')", show=False, priority=True),
+        Binding("space", "push_talk", show=False, priority=True),
     ]
 
     def __init__(self, session: ChatSession) -> None:
@@ -700,6 +742,12 @@ class AliaApp(App[None]):
         self.busy = False
         self.turn_thread: int | None = None
         self.turn_started = 0.0
+        # The acknowledgment of the spoken turn, once written and
+        # synthesized, and whether its time came before it was ready.
+        self.ack_command: list[str] | None = None
+        self.ack_due = False
+        # The last acknowledgments said, for the next one to differ.
+        self.recent_acks: list[str] = []
         self.turn_agent = AGENTS[True]
         self.escape_at = 0.0
         self.spinner_frame = 0
@@ -710,14 +758,29 @@ class AliaApp(App[None]):
         self.overlay = False
         self.talk: listen.Listener | None = None
         self.talk_text = ""
+        # Push-to-talk (/ptt): whether /talk uses it, when the last space
+        # came, whether the space is held (key repeat), whether a space
+        # awaits to be told a tap from the first repeat.
+        self.talk_ptt = listen.ptt_default()
+        self.ptt_last = 0.0
+        self.ptt_holding = False
+        self.ptt_pending = False
         # The conversations /history listed last, for /resume.
         self.listed: list[Path] = []
         # A spoken answer being written as it is read (tick_reveal).
         self.turn_spoken = False
         self.reveal = new_reveal()
-        # Interrupting by speaking: allowed with headphones, and used.
-        self.can_barge = False
-        self.barged = False
+        # How far the spoken answer is read (progress): read up to, then
+        # the part playing, up to, since when and for how long.
+        self.read_marks: tuple[int, int, float, float] = (0, 0, 0.0, 0.0)
+        # The running turn was cut off by the user (cut_off): what they
+        # heard of its answer, None when unknown; the message said over
+        # friday, sent once the cut turn ended; whether the message being
+        # said began over her.
+        self.cutting = False
+        self.cut_said: str | None = None
+        self.pending_message: str | None = None
+        self.barge_message = False
         self.main_thread = threading.get_ident()
         # Mentor panel: set to stop its thread; watch_turn_done asks it for
         # the summary of the agent's turn that just ended.
@@ -727,7 +790,10 @@ class AliaApp(App[None]):
         # Model -> when the mentor may try it again after a failure.
         self.watch_down: dict[str, float] = {}
         session.approve = self.approve_step
-        self.voice = speech.AnswerVoice(lambda: session.voice)
+        self.voice = speech.AnswerVoice(
+            lambda: session.voice,
+            rewriter(session.available_models,
+                     lambda: session.conf.model_name))
         session.on_answer = self.voice.heard
 
     def compose(self) -> ComposeResult:
@@ -818,6 +884,12 @@ class AliaApp(App[None]):
         tokens = session.session_in + session.session_out
         stats = Text()
         stats.append(f"{tokens:,} tokens", style=TEXT)
+        cached = getattr(session, "cached_in", 0)
+        if cached:
+            stats.append(f" (dont {cached:,} en cache)", style=MUTED)
+        context = getattr(session, "last_context", 0)
+        if context:
+            stats.append(f"  contexte {context:,}", style=MUTED)
         stats.append(f"  ~{session.history_tokens():,} en mémoire",
                      style=MUTED)
         self.query_one("#stats", Static).update(stats)
@@ -841,7 +913,7 @@ class AliaApp(App[None]):
         if not frames:
             return
         frame = frames.first()
-        frame.border_title = "A.L.I.A"
+        frame.border_title = "F.R.I.D.A.Y"
         talk = self.talk
         state = ("◉ parle" if speech.speaking() else
                  "◉ réfléchit" if self.busy else
@@ -914,15 +986,19 @@ class AliaApp(App[None]):
 
     def refresh_overlay(self) -> None:
         """Warm-up bar or /talk panel in place of the prompt, the prompt
-        back after them; the microphone is muted while alia thinks,
+        back after them; the microphone is muted while friday thinks,
         speaks or its voice warms up."""
         progress = speech.warming()
         talk = self.talk
         if talk is not None:
-            speaking = speech.speaking()
-            talk.barge_in = speaking and self.can_barge
-            talk.paused = (progress is not None or (speaking or self.busy)
-                           and not talk.barge_in)
+            active = speech.speaking() or self.busy
+            # While friday thinks or speaks, speaking over her cuts her
+            # off (barge_in); FRIDAY_BARGE=off mutes the microphone.
+            barge = listen.barge_enabled()
+            talk.paused = progress is not None or (
+                active and not barge and not talk.ptt)
+            talk.guarding = active and (barge or talk.ptt)
+            self.check_ptt_release(talk)
             if talk.state == "error":
                 self.notify(f"micro : {talk.error}", severity="error")
                 self.set_talk(False)
@@ -941,7 +1017,12 @@ class AliaApp(App[None]):
     def talk_view(self, talk: listen.Listener) -> Text:
         """The /talk panel: the reactor beside the state and the
         microphone level, then the transcript and the keys."""
-        state = "paused" if talk.paused else talk.state
+        state = ("paused" if talk.paused else
+                 ("pushing" if talk.ptt else "guarding")
+                 if talk.guarding and not talk.barged else
+                 "waiting" if talk.ptt and not talk.held
+                 and talk.state in ("listening", "hearing") else
+                 talk.state)
         label, color = TALK_STATES[state]
         if speech.speaking():
             color = ACCENT
@@ -953,7 +1034,8 @@ class AliaApp(App[None]):
             level.append(f"   {talk.mic}", style=MUTED)
         beside = [Text(label, style=f"bold {color}"), level, Text()]
         view = Text()
-        active = state != "paused" or speech.speaking()
+        active = (state not in ("paused", "guarding", "pushing", "waiting")
+                  or speech.speaking())
         for ray, text in zip(reactor(self.spinner_frame, color, active),
                              beside):
             view.append_text(ray)
@@ -963,12 +1045,17 @@ class AliaApp(App[None]):
         view.append("\n")
         if self.talk_text:
             view.append(self.talk_text, style=TEXT)
+        elif talk.ptt:
+            view.append("tiens espace (ou appuie une fois) et parle, "
+                        "lâche (ou rappuie) pour envoyer", style=MUTED)
         else:
-            view.append("parle, alia répond quand tu te tais",
+            view.append("parle, friday répond quand tu te tais",
                         style=MUTED)
         view.append("\n\n")
-        view.append_text(keys_hint(("ctrl+t", "quitter l'écoute"),
-                                   ("ctrl+p", "commands")))
+        keys = [("ctrl+t", "quitter l'écoute"), ("ctrl+p", "commands")]
+        if talk.ptt:
+            keys.insert(0, ("espace", "envoyer" if talk.held else "parler"))
+        view.append_text(keys_hint(*keys))
         return view
 
     def set_talk(self, on: bool) -> None:
@@ -977,47 +1064,149 @@ class AliaApp(App[None]):
             self.talk_text = ""
             self.talk = listen.Listener(
                 lambda text, finished: self.call_from_thread(
-                    self.heard, text, finished))
-            self.talk.on_barge = lambda: self.call_from_thread(self.barge)
-            self.can_barge = listen.headphones()
+                    self.heard, text, finished),
+                on_barge=lambda text: self.call_from_thread(
+                    self.barge_in, text),
+                echo_text=speech.voiced_text)
+            self.talk.ptt = self.talk_ptt
             self.talk.start()
             if self.session.voice:
-                speech.speak(TALK_GREETING)
+                speech.speak(f"{greeting()} {TALK_GREETING}")
         elif not on and self.talk is not None:
             self.talk.stop()
             self.talk = None
         self.refresh_overlay()
 
-    def barge(self) -> None:
-        """The user speaks over alia: he stops reading and, if he was
-        still writing, his turn ends; what he said stays shown."""
-        if not speech.speaking():
+    def set_ptt(self, on: bool) -> None:
+        """Push-to-talk on or off (/ptt); on starts /talk."""
+        self.talk_ptt = on
+        self.ptt_holding = self.ptt_pending = False
+        if self.talk is not None:
+            self.talk.ptt, self.talk.held = on, False
+        elif on:
+            self.set_talk(True)
+        self.refresh_overlay()
+
+    def check_action(self, action: str,
+                     parameters: tuple[object, ...]) -> bool | None:
+        """Space is push-to-talk only in /talk with /ptt on and no dialog
+        open, otherwise a space typed."""
+        if action == "push_talk":
+            return (self.talk is not None and self.talk.ptt
+                    and len(self.screen_stack) == 1)
+        return True
+
+    def action_push_talk(self) -> None:
+        """Space in push-to-talk: the first opens the microphone (and cuts
+        friday off); held, its repeats keep it open; let go, or a second
+        tap, sends what was said (check_ptt_release)."""
+        talk = self.talk
+        if talk is None:
             return
-        speech.stop()
-        if self.busy and self.turn_thread is not None:
-            self.barged = True
-            interrupt_thread(self.turn_thread)
-        self.end_reveal(cut=True)
+        self.ptt_last = time.monotonic()
+        if not talk.held:
+            self.ptt_holding = self.ptt_pending = False
+            talk.held = True
+            if self.busy or speech.speaking():
+                talk.barged = talk.over_echo = True
+                self.cut_off()
+        elif self.ptt_pending:
+            self.ptt_pending, self.ptt_holding = False, True
+        elif not self.ptt_holding:
+            self.ptt_pending = True
+        self.refresh_overlay()
+
+    def check_ptt_release(self, talk: listen.Listener) -> None:
+        """Let go: no space for PTT_REPEAT_SECONDS after a held one, or
+        after a second tap."""
+        if not (talk.held and (self.ptt_holding or self.ptt_pending)):
+            return
+        if time.monotonic() - self.ptt_last >= PTT_REPEAT_SECONDS:
+            talk.held = False
+            self.ptt_holding = self.ptt_pending = False
 
     def heard(self, text: str, finished: bool) -> None:
         """The message said so far in /talk, transcribed again after each
         pause; sent once the speaker is silent (finished), or ends it with
-        "point" (taken off)."""
-        if self.talk is None or self.busy:
+        "point" (taken off). Said over friday, it waits for the end of
+        the turn it cut off; only asking her to be quiet, it is not sent.
+        """
+        talk = self.talk
+        if talk is None or (self.busy and not talk.barged):
             return
         message, send = listen.split_send(text)
         self.talk_text = message if send else text
         if send or finished:
             message = message if send else text
             self.talk_text = ""
-            self.talk.clear()
-            if listen.FAREWELL.fullmatch(message):
+            talk.clear()
+            over, self.barge_message = self.barge_message, False
+            if over and listen.HUSH.fullmatch(message):
+                self.notify("friday se tait")
+            elif self.busy:
+                if message and not listen.FILLER.fullmatch(message):
+                    self.pending_message = message
+            elif listen.FAREWELL.fullmatch(message):
                 self.set_talk(False)
                 if self.session.voice:
-                    speech.speak(TALK_FAREWELL)
-                self.notify("écoute : off, au revoir monsieur")
+                    speech.speak(farewell())
+                self.notify(f"écoute : off. {farewell()}")
             elif message and not listen.FILLER.fullmatch(message):
                 self.start_turn(message, spoken=True)
+
+    def barge_in(self, text: str) -> None:
+        """In /talk, the user spoke over friday: she stops, and what they
+        say is the next message."""
+        if self.talk is None:
+            return
+        self.barge_message = True
+        self.talk_text = text
+        self.cut_off()
+        self.refresh_overlay()
+
+    def cut_off(self) -> None:
+        """Stop friday: the turn running and the answer being read. Of a
+        spoken answer, the history keeps only what was heard, marked as
+        cut off (ChatSession.mark_interrupted)."""
+        said = self.heard_answer()
+        if self.busy and self.turn_thread is not None:
+            self.cutting = self.turn_spoken
+            self.cut_said = said
+            speech.stop()
+            interrupt_thread(self.turn_thread)
+            return
+        reading = self.reveal["answer"] is not None and speech.speaking()
+        speech.stop()
+        if not reading:
+            return
+        self.session.mark_interrupted(said)
+        if said is not None:
+            self.reveal["answer"] = said or None
+        self.end_reveal()
+        self.system(Text(CUT_SHOWN, style=MUTED))
+
+    def heard_answer(self) -> str | None:
+        """What the user heard of the spoken answer, up to the word being
+        said; None when the turn's answer is not spoken (it is read on
+        screen)."""
+        if not (self.turn_spoken and self.session.voice
+                and speech.tts_command()):
+            return None
+        text = self.voice.text
+        done, to, since, seconds = self.read_marks
+        share = min((time.monotonic() - since) / max(seconds, 0.01), 1.0)
+        cut = done + int((to - done) * share)
+        if cut >= to:
+            return text[:to].rstrip()
+        space = text.rfind(" ", done, cut)
+        cut = max(done, space)
+        return f"{text[:cut].rstrip()} …" if cut else ""
+
+    def start_pending(self) -> None:
+        """Send the message said over friday, once her turn ended."""
+        message, self.pending_message = self.pending_message, None
+        if message and self.talk is not None and not self.busy:
+            self.start_turn(message, spoken=True)
 
     # -- input ------------------------------------------------------------
 
@@ -1033,7 +1222,7 @@ class AliaApp(App[None]):
             self.action_command(text)
             return
         if self.busy:
-            self.notify("alia travaille encore (esc pour interrompre)",
+            self.notify("friday travaille encore (esc pour interrompre)",
                         severity="warning")
             return
         self.start_turn(text)
@@ -1048,8 +1237,17 @@ class AliaApp(App[None]):
         if name == "/talk":
             on = self.talk is None if arg not in ("on", "off") else arg == "on"
             self.set_talk(on)
-            self.notify("écoute : on, alia répond quand tu te tais" if on
-                        else "écoute : off")
+            self.notify(("écoute : on, espace pour parler" if self.talk_ptt
+                         else "écoute : on, friday répond quand tu te tais")
+                        if on else "écoute : off")
+            return
+        if name == "/ptt":
+            on = (not self.talk_ptt if arg not in ("on", "off")
+                  else arg == "on")
+            self.set_ptt(on)
+            self.notify("push-to-talk : on, tiens espace pour parler" if on
+                        else "push-to-talk : off, friday répond quand tu "
+                             "te tais")
             return
         if self.busy:
             self.notify("attends la fin du tour (esc pour interrompre)",
@@ -1061,11 +1259,30 @@ class AliaApp(App[None]):
         elif name in ("/agent", "/chat"):
             session.use_tools = name == "/agent"
             self.refresh_status()
+        elif name == "/intense":
+            from .__main__ import intense_info
+
+            session.set_intense(not session.intense
+                                if arg not in ("on", "off") else arg == "on")
+            self.notify(intense_info(session))
+            self.refresh_status()
+        elif name == "/adaptive":
+            from .__main__ import adaptive_info
+
+            session.set_adaptive(not session.adaptive
+                                 if arg not in ("on", "off") else arg == "on")
+            self.notify(adaptive_info(session))
+            self.refresh_status()
         elif name == "/check":
             if arg in ("on", "off"):
                 session.check_work = arg == "on"
             self.notify(f"verification : "
                         f"{'on' if session.check_work else 'off'}")
+        elif name == "/rewrite":
+            if arg in ("on", "off"):
+                session.rewrite = arg == "on"
+            self.notify(f"reformulation : "
+                        f"{'on' if session.rewrite else 'off'}")
         elif name == "/confirm":
             if arg in ("on", "off"):
                 session.confirm_steps = arg == "on"
@@ -1095,8 +1312,11 @@ class AliaApp(App[None]):
             self.notify(f"diagnostics : "
                         f"{'on' if session.diagnostics else 'off'}")
         elif name == "/voice":
-            session.voice = (not session.voice if arg not in ("on", "off")
-                             else arg == "on")
+            if arg in speech.ENGINES:
+                speech.set_engine(arg)
+            session.voice = (not session.voice
+                             if arg not in ("on", "off", *speech.ENGINES)
+                             else arg != "off")
             if session.voice:
                 speech.warm_up()
             else:
@@ -1105,6 +1325,11 @@ class AliaApp(App[None]):
             self.notify(f"voix : {'on' if session.voice else 'off'}"
                         f" ({engine})" if engine else
                         "voix : aucune synthese vocale (say, espeak)")
+        elif name == "/tts":
+            if arg:
+                self.action_command(f"/voice {arg}")
+            else:
+                self.pick_engine()
         elif name == "/diff":
             self.show_diff(arg or None)
         elif name == "/watch":
@@ -1132,13 +1357,17 @@ class AliaApp(App[None]):
                             else "aucune cle\n", style=MUTED)
             text.rstrip()
             self.system(text)
+        elif name == "/latence":
+            self.system(Text(latency.report(), style=MUTED))
         elif name == "/bench":
             self.system(Text(session.bench(), style=MUTED))
         elif name == "/tokens":
             self.system(Text(
                 f"session {session.session_in:,} "
                 f"in / {session.session_out:,} out  historique "
-                f"~{session.history_tokens():,} tokens", style=MUTED))
+                f"~{session.history_tokens():,} tokens  cache "
+                f"{getattr(session, 'cached_in', 0):,}  dernier contexte "
+                f"{getattr(session, 'last_context', 0):,}", style=MUTED))
         elif name == "/history":
             self.show_history(arg)
         elif name == "/resume":
@@ -1146,6 +1375,7 @@ class AliaApp(App[None]):
         elif name == "/new":
             session.clear()
             session.session_in = session.session_out = 0
+            session.cached_in = session.last_context = 0
             self.close_session()
             self.refresh_status()
         else:
@@ -1160,6 +1390,38 @@ class AliaApp(App[None]):
         session.preferred_model = model
         session.rotator.reset_key(session.conf.llm.api_key_env)
         self.refresh_status()
+
+    def pick_engine(self) -> None:
+        """Choose the voice engine in a dialog, the current one marked."""
+        on = self.session.voice
+        current = os.environ.get(speech.ENGINE_ENV, speech.DEFAULT_ENGINE)
+        clips = len(speech.clone_clips())
+        engines = {
+            "kokoro": "Kokoro  voix féminine (siwis), rapide",
+            "pocket": "Pocket TTS  voix féminine (estelle), à comparer",
+            "supertonic": "Supertonic  voix F1, à comparer (projet archivé)",
+            "piper": "Piper   voix masculine (Pierre), très rapide",
+            "xtts": ("XTTS    voix clonée "
+                     f"({clips} fichier{'s' if clips > 1 else ''}), lente"
+                     if clips else "XTTS    Ana Florence, lente"),
+        }
+        items: list[tuple[str | None, Text]] = [
+            (None, Text("Moteur de voix", style=f"bold {ACCENT}"))]
+        for engine, description in engines.items():
+            label = Text("● " if on and engine == current else "  ",
+                         style=PRIMARY)
+            label.append(description)
+            items.append((engine, label))
+        label = Text("  " if on else "● ", style=PRIMARY)
+        label.append("Voix off")
+        items.append(("off", label))
+
+        def chosen(engine: str | None) -> None:
+            if engine:
+                self.action_command(f"/voice {engine}")
+                self.refresh_status()
+
+        self.push_screen(SelectDialog("Select voice", items), chosen)
 
     def pick_model(self) -> None:
         items: list[tuple[str | None, Text]] = []
@@ -1216,11 +1478,12 @@ class AliaApp(App[None]):
         self.exit()
 
     def action_interrupt(self) -> None:
-        if not self.busy or self.turn_thread is None:
+        reading = self.reveal["answer"] is not None and speech.speaking()
+        if not reading and (not self.busy or self.turn_thread is None):
             return
         now = time.monotonic()
         if now - self.escape_at < INTERRUPT_WINDOW_SECONDS:
-            interrupt_thread(self.turn_thread)
+            self.cut_off()
             self.escape_at = 0.0
         else:
             self.escape_at = now
@@ -1275,15 +1538,69 @@ class AliaApp(App[None]):
         self.end_reveal()
         self.turn_spoken = spoken
         self.voice.on_progress = self.progress if spoken else None
+        self.read_marks = (0, 0, 0.0, 0.0)
+        self.cutting, self.cut_said = False, None
+        talk = self.talk
+        latency.begin(spoken, talk.ended_at if spoken and talk else None)
+        latency.mark("sent")
         self.open_session()
         self.set_title(text)
         self.turn_agent = AGENTS[self.session.use_tools]
         self.add(user_line(text, self.turn_agent[1]))
         self.busy = True
-        self.turn_started = time.monotonic()
+        self.turn_started = started = time.monotonic()
         self.word_offset = random.randrange(len(THINKING_WORDS))
         self.refresh_status()
+        self.ack_command = None
+        self.ack_due = False
+        if spoken and self.session.voice:
+            self.prepare_ack(text, started)
+            self.set_timer(ACK_DELAY_SECONDS,
+                           lambda: self.acknowledge(started))
         self.run_turn(text)
+
+    @work(thread=True, group="ack")
+    def prepare_ack(self, text: str, started: float) -> None:
+        """Have the acknowledgment of `text` written and synthesized, as
+        the turn begun at `started` sends its first request."""
+        session = self.session
+        model = ack_model(session.available_models())
+        if model is None:
+            return
+        phrase, tokens_in, tokens_out = write_ack(
+            model, text, session.history[-2:], self.recent_acks)
+        session.session_in += tokens_in
+        session.session_out += tokens_out
+        command = speech.prepare_ack(phrase) if phrase else None
+        if phrase:
+            self.recent_acks = [*self.recent_acks, phrase][-RECENT_ACKS:]
+        if command is not None:
+            self.call_from_thread(self.ack_ready, command, started)
+
+    def ack_ready(self, command: list[str], started: float) -> None:
+        """The acknowledgment of the turn begun at `started` can be said:
+        at once when its time has come, else when it does."""
+        if self.turn_started != started:
+            return
+        self.ack_command = command
+        if self.ack_due:
+            self.acknowledge(started)
+
+    def acknowledge(self, started: float) -> None:
+        """Say that the message was heard, when the turn begun at
+        `started` is still running, nothing is said yet and it is not too
+        late; when its phrase is not ready, it is said once it is."""
+        if not (self.busy and self.turn_started == started
+                and not speech.speaking()):
+            return
+        if time.monotonic() - started > ACK_LATEST_SECONDS:
+            return
+        if self.ack_command is None:
+            self.ack_due = True
+            return
+        command, self.ack_command = self.ack_command, None
+        self.ack_due = False
+        speech.acknowledge(command)
 
     @work(thread=True, exclusive=True, group="turn")
     def run_turn(self, text: str) -> None:
@@ -1299,20 +1616,19 @@ class AliaApp(App[None]):
         self.call_from_thread(self.finish_turn, answer)
 
     def finish_turn(self, answer: str) -> None:
+        latency.mark("done")
         self.busy = False
         self.watch_turn_done = True
         elapsed = time.monotonic() - self.turn_started
         failed = answer.startswith(ERROR_PREFIXES)
-        if self.barged:  # cut off by the user, already shown
-            self.barged = False
-            self.voice.done(answer, failed=True)
-            self.refresh_status()
-            return
         name, color = self.turn_agent
         meta = Text()
         meta.append("◈ ", style=color)
         meta.append(name, style=TEXT)
         meta.append(f" · {elapsed:.1f}s", style=MUTED)
+        if self.cutting:
+            self.finish_cut_turn(answer, meta)
+            return
         revealing = (self.turn_spoken and not failed
                      and self.session.voice and speech.tts_command())
         if failed:
@@ -1325,12 +1641,31 @@ class AliaApp(App[None]):
         if not revealing:
             self.add(Static(meta, classes="meta"))
         self.refresh_status()
+        self.start_pending()
+
+    def finish_cut_turn(self, answer: str, meta: Text) -> None:
+        """End of a spoken turn cut off by the user: what they heard of
+        its answer stays, on screen and in the history."""
+        said, failed = self.cut_said, answer.startswith(ERROR_PREFIXES)
+        self.cutting, self.cut_said = False, None
+        self.session.mark_interrupted(said)
+        self.end_reveal()
+        shown = said if said is not None else ("" if failed else answer)
+        if shown:
+            self.add(Markdown(shown, classes="assistant"))
+        self.system(Text(CUT_SHOWN, style=MUTED))
+        self.voice.done(answer, True)
+        self.add(Static(meta, classes="meta"))
+        self.refresh_status()
+        self.start_pending()
 
     # -- spoken answer, written as it is read -----------------------------
 
     def progress(self, read_to: int, seconds: float) -> None:
         """From the speech thread: the answer is read up to `read_to` in
-        `seconds`."""
+        `seconds`; read_marks keep where the voice is, for cut_off."""
+        self.read_marks = (self.read_marks[1], read_to, time.monotonic(),
+                           seconds)
         self.call_from_thread(self.reveal_to, read_to, seconds)
 
     def reveal_to(self, read_to: int, seconds: float) -> None:
@@ -1369,19 +1704,14 @@ class AliaApp(App[None]):
             widget.update(written)
             self.messages.scroll_end(animate=False)
 
-    def end_reveal(self, cut: bool = False) -> None:
-        """The answer in full, formatted, in place of its spoken writing;
-        `cut` when the user interrupted: as far as it was written."""
+    def end_reveal(self) -> None:
+        """The answer in full, formatted, in place of its spoken writing."""
         reveal = self.reveal
         answer, meta = reveal["answer"], reveal["meta"]
-        if cut and answer is None and self.voice.stream is not None:
-            answer = self.voice.stream.raw[:reveal["shown"]].rstrip() + " …"
         if reveal["widget"] is not None:
             reveal["widget"].remove()
         if answer is not None:
             self.add(Markdown(answer, classes="assistant"))
-        if cut:
-            meta = Text("◦ interrompu", style=MUTED)
         if meta is not None:
             self.add(Static(meta, classes="meta"))
         self.reveal = new_reveal()
@@ -1513,7 +1843,7 @@ class AliaApp(App[None]):
 
     @work(thread=True, group="watch", exit_on_error=False)
     def watch_loop(self, stop: threading.Event) -> None:
-        """Run the mentor; an unexpected error stops it, never alia."""
+        """Run the mentor; an unexpected error stops it, never friday."""
         try:
             self.mentor(stop)
         except Exception as error:  # noqa: BLE001
@@ -1602,16 +1932,21 @@ class AliaApp(App[None]):
             status(panel.set_status, "observe les modifications")
 
     def watch_models(self) -> list[str]:
-        """Models the mentor tries, in order: the agent's current one,
-        then every other model with a key, minus those that failed lately
-        for the mentor or for the agent."""
+        """Models the mentor tries, in order: those of the "mentor" role
+        of models.json (Claude Opus), then the agent's current one, then
+        every other model with a key, minus those that failed lately for
+        the mentor or for the agent."""
         session = self.session
         now = time.monotonic()
         agent_down = getattr(session, "down", {})
         current = session.conf.model_name
-        models = [current] + [model for model in AUTHORIZED_LLM
-                              if model != current and model not in agent_down
-                              and has_key(spec_for_model(model))]
+        mentors = [model for model in ROLES.get("mentor", ())
+                   if has_key(spec_for_model(model))]
+        models = mentors + [current] + [
+            model for model in AUTHORIZED_LLM
+            if model != current and model not in agent_down
+            and has_key(spec_for_model(model))]
+        models = list(dict.fromkeys(models))
         return [model for model in models
                 if self.watch_down.get(model, 0.0) <= now][:WATCH_MAX_MODELS]
 
@@ -1645,7 +1980,7 @@ class AliaApp(App[None]):
 
 def run_tui(session: ChatSession) -> None:
     try:
-        AliaApp(session).run()
+        FridayApp(session).run()
     finally:
         # A Ctrl+C during shutdown skips on_unmount: errors raised after
         # must go to the terminal, not to a TUI with no widget left.

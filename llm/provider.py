@@ -24,9 +24,22 @@ from schemas.tools.limits import (
 load_dotenv()
 
 DEFAULT_MAX_TOKENS = MAX_TOKENS_PER_REQUEST
+# Sent to a local server, which needs no key but some clients expect one.
+LOCAL_KEY = "local"
+THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
+THINK_END = "</think>"
 REMAINING_PREFIX = "x-ratelimit-remaining-"
 DURATION = re.compile(
     r"^(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?$")
+
+
+def without_thinking(text: str) -> str:
+    """The reply without the reasoning a thinking model left in it: its
+    <think> blocks, and whatever comes before a lone </think>."""
+    text = THINK_BLOCK.sub("", text)
+    if THINK_END in text:
+        text = text.rsplit(THINK_END, 1)[1]
+    return text.strip("\n")
 
 
 def parse_duration(value: str) -> float | None:
@@ -130,10 +143,13 @@ class OpenAICompatibleProvider(LLMProvider):
         api_key_env: str,
         extra_payload: dict[str, Any] | None = None,
         timeout: float = REQUEST_TIMEOUT_SECONDS,
+        needs_key: bool = True,
     ) -> None:
         self.model = model
         self.api_url = api_url
         self.api_key_env = api_key_env
+        # False for a local server, which ignores the key.
+        self.needs_key = needs_key
         self.extra_payload = extra_payload or {}
         self.timeout = timeout
         # Streaming callback: None at each attempt, then the text pieces.
@@ -149,6 +165,8 @@ class OpenAICompatibleProvider(LLMProvider):
     ) -> LLMResult:
         """Call the endpoint with the key currently set in os.environ."""
         key = os.environ.get(self.api_key_env, "").split(",")[0].strip()
+        if not key and not self.needs_key:
+            key = LOCAL_KEY
         if not key:
             raise RuntimeError(
                 f"{self.api_key_env} absente de l'environnement :"
@@ -192,12 +210,14 @@ class OpenAICompatibleProvider(LLMProvider):
         body = response.json()
         usage = body.get("usage", {})
         return LLMResult(
-            text=body["choices"][0]["message"].get("content") or "",
+            text=without_thinking(
+                body["choices"][0]["message"].get("content") or ""),
             input_tokens=usage.get("prompt_tokens", 0),
             output_tokens=usage.get("completion_tokens", 0),
             latency_ms=latency_ms,
             model_name=self.model,
             api_url=self.api_url,
+            cached_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
             rate_limits=rate_limits(response.headers),
         )
 
@@ -242,7 +262,7 @@ class OpenAICompatibleProvider(LLMProvider):
         text = "".join(parts)
         chars = sum(len(m["content"]) for m in payload["messages"])
         return LLMResult(
-            text=text,
+            text=without_thinking(text),
             input_tokens=usage.get("prompt_tokens",
                                    chars // CHARS_PER_TOKEN),
             output_tokens=usage.get("completion_tokens",
@@ -250,6 +270,7 @@ class OpenAICompatibleProvider(LLMProvider):
             latency_ms=(time.monotonic() - start) * 1000,
             model_name=self.model,
             api_url=self.api_url,
+            cached_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
             rate_limits=rate_limits(response.headers),
         )
 

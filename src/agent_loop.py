@@ -10,7 +10,13 @@ from typing import TypeVar
 
 import httpx
 
-from llm import TokenRotator, UsageTracker, make_llm, spec_for_model
+from llm import (
+    SpeedTracker,
+    TokenRotator,
+    UsageTracker,
+    make_llm,
+    spec_for_model,
+)
 from llm.registry import has_key
 from schemas import (
     STOP_SEQUENCES,
@@ -42,12 +48,14 @@ from schemas.tools.limits import (
     MAX_OBS_CHARS,
     MAX_OLD_CODE_CHARS,
     MAX_EMPTY_RESPONSES,
-    MAX_TOKENS_PER_REQUEST,
     MAX_WAIT_WITH_FALLBACK_SECONDS,
+    NORMAL,
+    LoopProfile,
     PAUSE_BEFORE_ABORT_SECONDS,
     FALLBACK_STATUSES,
     INTERRUPT_POLL_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
+    LOCAL_REQUEST_TIMEOUT_SECONDS,
 )
 from schemas.models_config import AUTHORIZED_LLM, MODEL_RATE_LIMITS
 from schemas.tools.tools_agent import (
@@ -272,6 +280,9 @@ class AgentLoop:
 
     def __init__(self, conf: AgentLoopConf) -> None:
         self.conf = conf
+        # How much of the turn the model sees and how long its replies may
+        # be: NORMAL, or INTENSE in the chat's /intense mode.
+        self.profile: LoopProfile = NORMAL
         self.request_cap: int | None = None
         self.pinned_url: str | None = conf.api_url_override
         self.pinned_provider: str | None = (
@@ -290,6 +301,8 @@ class AgentLoop:
         # Last x-ratelimit-* headers per key: {kind: (remaining, reset_at)}
         self.quotas: dict[str, dict[str, tuple[int, float | None]]] = {}
         self.usage = UsageTracker(MODEL_RATE_LIMITS)
+        # Seconds per request of each model: the slow ones come last.
+        self.speed = SpeedTracker()
         # For /bench: 429s per model, and the models that gave up with
         # their last status, until one of them answers again.
         self.rate_limits: dict[str, int] = {}
@@ -377,8 +390,8 @@ class AgentLoop:
             self.paused = True
             show_pause(PAUSE_BEFORE_ABORT_SECONDS)
             pause(PAUSE_BEFORE_ABORT_SECONDS)
-            self.fallback_models = (self.available_models()
-                                    or list(AUTHORIZED_LLM))
+            self.fallback_models = self.speed.rank(
+                self.available_models() or list(AUTHORIZED_LLM))
         if not self.fallback_models:
             raise NoModelAvailableError(self.exhausted)
         self.switch_model(self.fallback_models.pop(0))
@@ -495,6 +508,8 @@ class AgentLoop:
                 elapsed_ms = (time.monotonic() - request_start) * 1000
                 step_in += result.input_tokens
                 step_out += result.output_tokens
+                self.cached_in = getattr(self, "cached_in", 0) + result.cached_tokens
+                self.last_context = result.input_tokens
                 if DEBUG_FALLBACK:
                     show_llm_debug(step, self.conf.model_name,
                                    self.conf.api_url, self.system_prompt,
@@ -503,6 +518,8 @@ class AgentLoop:
                     empty += 1
                     retries += 1
                     continue
+                self.speed.record(self.conf.model_name, elapsed_ms / 1000,
+                                  result.output_tokens)
                 self.handover = False
                 self.paused = False
                 self.rotator.settle(self.conf.llm.api_key_env)
@@ -545,8 +562,10 @@ class AgentLoop:
         if self.handover:
             prompt += "\n\n" + create_newcontext(self.context, self.task)
         if hasattr(self.conf.llm, "timeout"):
-            self.conf.llm.timeout = min(REQUEST_TIMEOUT_SECONDS,
-                                        self.time_left())
+            cap = (LOCAL_REQUEST_TIMEOUT_SECONDS
+                   if not getattr(self.conf.llm, "needs_key", True)
+                   else REQUEST_TIMEOUT_SECONDS)
+            self.conf.llm.timeout = min(cap, self.time_left())
         llm = self.conf.llm
         max_tokens = self.output_cap(used_out)
         return interruptible(lambda: llm(
@@ -619,19 +638,21 @@ class AgentLoop:
     def output_cap(self, used_out: int) -> int:
         """Return max_tokens for the next request from the output budget."""
         limit = self.conf.max_output_tokens
+        per_request = self.profile.request_tokens
         if limit is None:
-            return MAX_TOKENS_PER_REQUEST
-        return max(1, min(MAX_TOKENS_PER_REQUEST, limit - used_out))
+            return per_request
+        return max(1, min(per_request, limit - used_out))
 
     def truncated_view(self, messages: list[dict],
                        last_iter: int) -> list[dict]:
         """History sent to the model, keeping `last_iter` turns intact."""
-        return truncate_history(messages, last_iter=last_iter)
+        return truncate_history(messages, last_iter=last_iter,
+                                max_obs_chars=self.profile.old_obs_chars)
 
     def fit_view(self, messages: list[dict], used_in: int) -> list[dict]:
         """Largest truncated history that fits the input budget and cap."""
         limit = self.conf.max_input_tokens
-        for last_iter in range(INTACT_TURNS, 0, -1):
+        for last_iter in range(self.profile.intact_turns, 0, -1):
             view = self.truncated_view(messages, last_iter)
             chars = (len(self.system_prompt)
                      + sum(len(m["content"]) for m in view))

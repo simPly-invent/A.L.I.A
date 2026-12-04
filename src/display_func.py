@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 import textwrap
+from datetime import datetime
 from typing import Any, Callable
 
 Listener = Callable[[str, dict[str, Any]], None]
@@ -120,7 +121,7 @@ def show_check(check: int, total: int) -> None:
 
 
 def show_verify(round_: int, total: int, problems: list[str]) -> None:
-    """Announce that alia sends the answer back, and why."""
+    """Announce that friday sends the answer back, and why."""
     lines = [f"- {problem.splitlines()[0]}" for problem in problems]
     text = (f"Controle {round_}/{total} : la reponse ne correspond pas aux "
             "faits, retour a l'agent\n" + "\n".join(lines))
@@ -129,9 +130,16 @@ def show_verify(round_: int, total: int, problems: list[str]) -> None:
     print(f"{DIM}--- {text} ---{RESET}")
 
 
+def show_rewrite(text: str) -> None:
+    """Show how the message was rewritten before it was sent."""
+    if emit("rewrite", text=f"compris : {text}"):
+        return
+    print(f"{DIM}compris : {text}{RESET}")
+
+
 def show_answer(answer: str) -> None:
     width = min(ANSWER_COLUMNS, shutil.get_terminal_size().columns)
-    print(f"\n{GREEN}{BOLD}alia{RESET}\n{wrap_answer(answer, width)}\n")
+    print(f"\n{GREEN}{BOLD}friday{RESET}\n{wrap_answer(answer, width)}\n")
 
 
 def show_diff(diff: str) -> None:
@@ -147,6 +155,33 @@ def show_diff(diff: str) -> None:
             print(f"{CYAN}{line}{RESET}")
         else:
             print(line)
+
+
+# (until this hour, greeting, farewell): the first one that is not past.
+DAY_PARTS = (
+    (5, "Bonsoir, monsieur. Encore debout ?", "Bonne nuit, monsieur."),
+    (12, "Bonjour, monsieur.", "Bonne journée, monsieur."),
+    (18, "Bon après-midi, monsieur.", "Bonne fin de journée, monsieur."),
+    (22, "Bonsoir, monsieur.", "Bonne soirée, monsieur."),
+    (24, "Bonsoir, monsieur. Il se fait tard.", "Bonne nuit, monsieur."),
+)
+
+
+def day_part(now: datetime | None = None) -> tuple[str, str]:
+    """The greeting and the farewell for the time of day."""
+    hour = (now or datetime.now().astimezone()).hour
+    for until, greeting, farewell in DAY_PARTS:
+        if hour < until:
+            return greeting, farewell
+    return DAY_PARTS[-1][1:]
+
+
+def greeting(now: datetime | None = None) -> str:
+    return day_part(now)[0]
+
+
+def farewell(now: datetime | None = None) -> str:
+    return day_part(now)[1]
 
 
 def show_turn_stats(used_in: int, used_out: int, model: str,

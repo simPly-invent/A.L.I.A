@@ -1,14 +1,13 @@
 #!/bin/sh
-# Installe alia : curl -fsSL https://raw.githubusercontent.com/simPly-invent/A.L.I.A/main/install.sh | sh
+# Installe friday : curl -fsSL https://raw.githubusercontent.com/simPly-invent/friday/main/install.sh | sh
 # Relancer la meme commande met a jour l'installation.
 set -eu
 
-REPO="${ALIA_REPO:-https://github.com/simPly-invent/A.L.I.A.git}"
-BRANCH="${ALIA_BRANCH:-main}"
-DIR="${ALIA_DIR:-$HOME/.alia}"
+REPO="${FRIDAY_REPO:-https://github.com/simPly-invent/friday.git}"
+BRANCH="${FRIDAY_BRANCH:-main}"
+DIR="${FRIDAY_DIR:-$HOME/.friday}"
 BIN_DIR="$HOME/.local/bin"
 
-command -v curl -LsSf https://astral.sh/uv/install.sh | sh   
 command -v git >/dev/null 2>&1 || { echo "git est requis." >&2; exit 1; }
 
 if ! command -v uv >/dev/null 2>&1; then
@@ -54,13 +53,13 @@ else
 fi
 
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/alia" <<EOF
+cat > "$BIN_DIR/friday" <<EOF
 #!/bin/sh
-exec uv run --quiet --project "$DIR" --env-file "$ENV_FILE" alia "\$@"
+exec uv run --quiet --project "$DIR" --env-file "$ENV_FILE" friday "\$@"
 EOF
-chmod +x "$BIN_DIR/alia"
+chmod +x "$BIN_DIR/friday"
 
-echo "alia installe dans $BIN_DIR/alia"
+echo "friday installe dans $BIN_DIR/friday"
 case ":$PATH:" in
 	*":$BIN_DIR:"*) ;;
 	*) echo "Ajoute $BIN_DIR a ton PATH : echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;

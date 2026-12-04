@@ -1,243 +1,292 @@
-*Alia — A.L.I.A, Assistante Logicielle Intelligente et Attentive — by
-mobenais. It started as jarvis, a project of the 42 curriculum, and has
-since grown well beyond it.*
+# Friday
 
-# Alia
+*By mobenais. Built on Agent Smith, a 42 project: jarvis, Friday's first
+version, started from its base, then came Alia (A.L.I.A, Assistante
+Logicielle Intelligente et Attentive), and Friday has since grown well
+beyond it.*
 
-Alia is a coding assistant for the terminal. Start it in any directory and
-talk to it: it reads, searches and edits the files of that directory, can look
-things up on the web, and runs every step as Python code in a sandbox. It
-answers aloud with a French voice, and `/talk` turns it into a voice
-conversation.
+Friday is a coding assistant for the terminal, with a voice. Start it in any
+directory and talk to it, typed or out loud: it reads, searches and edits the
+files of that directory, runs commands and programs, looks things up on the
+web, and answers aloud in French. Every step it takes is Python code run in a
+sandbox.
+
+She speaks of herself in the feminine, calls you "monsieur", and is calm,
+precise, heavily sarcastic and brutally frank: no flattery, and a bad idea is
+called one before it is fixed.
 
 How every part works, pipeline by pipeline: [DOCUMENTATION.md](DOCUMENTATION.md).
 
-## Table of Contents
-
 - [Install](#install)
-- [Usage](#usage)
+- [Quick start](#quick-start)
+- [Talking to Friday](#talking-to-friday)
+- [Commands](#commands)
+- [Models](#models)
 - [How a turn works](#how-a-turn-works)
 - [Tools](#tools)
-- [Sandbox Design](#sandbox-design)
-- [Resources](#resources)
+- [Sandbox](#sandbox)
+- [Credits](#credits)
 
 ## Install
 
+One line, which also updates an existing install:
+
 ```bash
-make install        # uv sync, asks for the API keys, adds the `alia` alias
+curl -fsSL https://raw.githubusercontent.com/simPly-invent/friday/main/install.sh | sh
+```
+
+Or from a clone:
+
+```bash
+git clone https://github.com/simPly-invent/friday.git && cd friday
+make install        # uv sync, asks for the API keys, adds the `friday` alias
+make local          # optional: Ollama and the local models of models.json (~8 GB)
+make voice          # optional: the voices and Whisper, downloaded ahead of time
 source ~/.zshrc
 ```
 
-The pieces can be run on their own:
+| Target | Effect |
+|--------|--------|
+| `make keys` | (re)enter the API keys, stored in `.env` (chmod 600). Several keys of one provider go on one line, comma-separated: on a 429 the next one is used |
+| `make alias` | add or update the `friday` alias in `~/.zshrc` |
+| `make voice` | download the voices reading the answers and Whisper for `/talk` (~600 MB, ~2 GB more for XTTS on Apple Silicon) |
+| `make vscode` | install the VS Code extension (`vscode/`) |
+| `sh uninstall.sh` | remove the command and the alias; asks before removing the install, history, voices and models (`--yes`: all) |
 
-```bash
-make keys           # (re)enter the API keys, stored in .env (chmod 600)
-make alias          # add or update the `alia` alias in ~/.zshrc
-make voice          # download the voices reading the answers and Whisper for /talk (~600 MB, ~2 GB more on Apple Silicon)
-sh uninstall.sh     # remove the command and the alias; asks before removing the install, history, voices and models (--yes: all)
-```
+macOS on Apple Silicon gets the most out of it (Whisper and XTTS on the GPU);
+Linux works, with the CPU voices.
 
-`make keys` asks for every `*_API_KEY` of `.env.example` (Groq, Gemini,
-Mistral). Several keys of one provider go on one line, separated by commas: on a
-429 the next one is used. An empty answer keeps the current key.
-
-## Usage
+## Quick start
 
 ```bash
 cd ~/some/project
-alia                                # agent mode on the current directory
-alia --model-name <model>           # see /models
-alia --allow-shell                  # run system commands without asking first
-alia --no-network                   # no internet, no web tools
-alia --no-tools                     # plain chat, no file access
-alia --no-voice                     # do not read the answers aloud
-alia --root path/to/project         # another directory than the current one
+friday                          # agent on the current directory
+friday --root path/to/project   # on another directory
 ```
 
-From the repository, `make chat` does the same on the repository itself.
+| Option | Effect |
+|--------|--------|
+| `--model-name <model>` | start on this model (see `/models`) |
+| `--adaptive` | Claude chosen per task: haiku, sonnet or opus |
+| `--intense` | big projects: a checked plan, no step or time limit |
+| `--allow-shell` | run system commands without asking first |
+| `--confirm` | ask before every step |
+| `--no-network` | no internet, no web tools |
+| `--no-tools` | plain chat, no file access |
+| `--restricted` | no `run_code` sandboxes |
+| `--no-voice` | do not read the answers aloud |
+| `--tts <engine>` | voice engine: `kokoro`, `piper`, `xtts`, `pocket`, `supertonic` |
+| `--plain` | line-based interface instead of the full-screen one |
 
-In the chat:
+From the repository, `make chat` runs Friday on the repository itself. A line
+ending with `\` continues on the next one.
 
-| Command        | Effect                                              |
-|----------------|-----------------------------------------------------|
-| `/agent`       | agent mode: the model reads and edits files (default) |
-| `/chat`        | plain conversation, no tools (fewer tokens)         |
+## Talking to Friday
+
+**The voice.** Every final answer is read aloud, code left out, and written
+word by word as it is said. The default voice is Kokoro-82M's French "siwis"
+(about 330 MB, Apache 2.0): natural, light, it starts at once. Others, with
+`--tts` or `/voice <engine>`:
+
+| Engine | Voice |
+|--------|-------|
+| `kokoro` | default: natural and light |
+| `piper` | Piper's French "pierre": the fastest, where Kokoro is not installed |
+| `xtts` | XTTS-v2 on the GPU (Apple Silicon, about 2 GB, non-commercial CPML license): the most natural, warms up for about a minute |
+| `pocket`, `supertonic` | Pocket TTS and Supertonic, to compare with Kokoro; downloaded on first use |
+
+Without any of them, `say` on macOS (Thomas, or `FRIDAY_VOICE`), `espeak`
+elsewhere. English technical words are respelled so a French voice says them
+right (`src/pronunciations.json`).
+
+**`/talk` (Ctrl+T)** turns the session into a conversation:
+
+- What you say is cleaned of background noise and transcribed locally by
+  Whisper (on the GPU on Apple Silicon). The message is sent when you stay
+  silent for about a second, sooner after a finished sentence, or at once if
+  it ends with "point".
+- A message still unanswered after 1.2 s gets a short spoken reply written
+  for it ("Ah, le micro encore ?"), and a general question goes to a quicker
+  model.
+- Speak over Friday to cut her off: she stops, remembers what you heard of
+  her answer, and answers what you say instead. "Stop" or "attends" only
+  silence her; `FRIDAY_BARGE=off` turns this off.
+- **`/ptt`** switches to push-to-talk: only what you say while Space is held
+  counts, sent when you let go. A tap opens the microphone and a second tap
+  sends. `FRIDAY_PTT=on` makes it the default.
+- "Au revoir Friday" (or "fin de l'écoute") ends it. macOS asks once for the
+  terminal's microphone permission.
+
+## Commands
+
+**Session**
+
+| Command | Effect |
+|---------|--------|
+| `/new` | new session |
+| `/history [word]` | past conversations, newest first, or those containing a word (saved in `~/.local/share/friday/history/`) |
+| `/resume n` | take back conversation `n` of `/history`, with its context |
+| `/undo` | put back the files the last turn wrote, edited or deleted; repeat it to go further back. A file changed since is left alone |
+| `/diff [path]` | colored diff of what Friday changed since launch |
+| `/watch [on\|off]` | mentor mode: comments your own edits as you make them |
+| `/help`, `/exit` | the command list; quit (or Ctrl+D) |
+
+**How Friday works**
+
+| Command | Effect |
+|---------|--------|
+| `/agent`, `/chat` | agent mode, which reads and edits files (default), or plain conversation without tools (Tab switches) |
+| `/intense [on\|off]` | big projects: a checklist kept and checked, no step or time limit |
+| `/adaptive [on\|off]` | Claude chosen per task: haiku, sonnet or opus |
 | `/check [on\|off]` | verify the result against the request before finishing (default on) |
-| `/diff [path]` | colored diff of what alia changed, no tokens used |
-| `/undo` | put back the files the last turn wrote, edited or deleted; repeat it to go further back. A file changed since that turn is left alone |
+| `/rewrite [on\|off]` | rephrase each short message before sending it |
+| `/confirm [on\|off]` | ask before every step |
 | `/commands [on\|off]` | ask before each step that runs a system command (default on, off with `--allow-shell`) |
-| `/allow [command]` | list the commands that never ask (in `~/.config/alia/allowed_commands`), or add one: `git status` also allows `git status -s`. Answer `t` in the approval to always allow the commands of that step |
-| `/disallow command` | remove a command from that list |
+| `/allow [command]`, `/disallow command` | list, add or remove the commands that never ask (`~/.config/friday/allowed_commands`). Answer `t` in an approval to always allow its commands |
 | `/diagnostics [on\|off]` | append the compiler/linter report to each step that edits files (default on) |
-| `/voice [on\|off]` | toggle the voice (or set it): reads the final answer aloud, code left out; an answer that is only code is not read (default on, off with `--no-voice`). On Apple Silicon the voice is an XTTS-v2 voice (`XTTS_VOICE` in `src/speech.py`, see `xtts_voices.json`) on the GPU (about 2 GB, non-commercial CPML license): it warms up once, for about a minute, a bar replacing the prompt meanwhile, then stays loaded: `/voice off` and `/voice on` are instant. Elsewhere, or with `ALIA_TTS=piper`, Piper's French "pierre". `make voice` downloads them; without either, `say` on macOS (Thomas, or `ALIA_VOICE`), `espeak` elsewhere |
-| `/talk [on\|off]` (Ctrl+T) | conversation by voice: the prompt gives way to a listening panel, what you say is transcribed locally by Whisper (`small`, `STT_MODEL` in `src/listen.py`) and cleaned of background noise first; the message is sent when you stay silent for about 1 second (`SEND_SILENCE_SECONDS`). The answer is short and spoken, written word by word as it is read; with headphones you can interrupt alia by speaking; saying "au revoir Alia" (or "fin de l'écoute", "stop") ends `/talk`. Typed messages are not affected. Full-screen interface only; macOS asks once for the microphone permission of the terminal |
-| `/history [word]` | past conversations, newest first, or those containing a word; every exchange is saved in `~/.local/share/alia/history/` |
-| `/resume n` | take back conversation `n` of `/history`: alia gets its context again, and what follows is added to it |
-| `/model [name]`| show or change the model                            |
-| `/models`      | list the allowed models                             |
-| `/keys`        | API key rotation per provider                       |
-| `/tokens`      | tokens used and history size                        |
-| `/bench`       | 429s per model, and how many models can still answer |
-| `/clear`       | forget the conversation                             |
-| `/exit`        | quit (or Ctrl+D)                                    |
 
-A line ending with `\` continues on the next one.
+**Voice**
+
+| Command | Effect |
+|---------|--------|
+| `/voice [on\|off\|<engine>]` | toggle the voice, or switch engine and turn it on |
+| `/tts` | choose the voice engine in a list |
+| `/talk [on\|off]` | voice conversation (Ctrl+T) |
+| `/ptt [on\|off]` | push-to-talk for `/talk` |
+
+**Models and usage**
+
+| Command | Effect |
+|---------|--------|
+| `/models` | choose the model in a list |
+| `/model_name` | the model in use |
+| `/keys` | API key rotation per provider |
+| `/tokens` | tokens used and history size |
+| `/bench` | 429s per model, and how many models can still answer |
+| `/latence` | for the last turns, seconds from your message to the first word, the first sound and the end |
+
+## Models
+
+Friday runs **fully locally** by default: the models of `models.json` are
+served by Ollama on this machine (`make local`), with no key and no network.
+On 8 GB of memory they are 3-4B models, slower and weaker than hosted ones.
+`FRIDAY_MODELS=remote` uses the hosted providers of `models.remote.json`
+instead (Groq, Gemini, Mistral, keys from `make keys`), and Claude can be
+used through a Claude subscription (`claude-code:*` models). Each model has
+roles (agent, fast, voice, vision, transcript...) and a task goes to the
+first model of its role that answers.
 
 ## How a turn works
 
-Each message starts a Thought -> Code -> Observation loop (`src/chat_session.py`
+Each message starts a Thought → Code → Observation loop (`src/chat_session.py`
 on top of `src/agent_loop.py`) that ends when the model writes `Answer:`.
 
-1. **Prompt.** `SYSTEM_PROMPT_CHAT_AGENT` (`schemas/tools/prompts.py`) followed by
-   the sandbox manual, generated from the connected MCP server, so the tool list
+1. **Prompt.** Friday's persona and rules (`schemas/tools/prompts.py`), then
+   the sandbox manual, generated from the connected MCP server: the tool list
    is never hardcoded.
-2. **Call.** `make_llm(model)` (`llm/registry.py`) builds an OpenAI-compatible
-   client for the model's provider. Generation stops on `<end_code>` so the model
-   cannot invent an observation.
-3. **Extraction.** `extract_code` (`schemas/tools/tools_agent.py`) accepts a Python
-   block and several other tool-call formats, converted into Python calls; every
-   liberty taken is reported back to the model.
-4. **Execution.** The code runs in the sandbox; stdout, stderr, errors, timeouts
-   and truncation become the next observation.
-5. **Provider failures.** On 429 the next key of the provider is used; when a
-   provider is exhausted the loop switches to the next model of `models.json`
-   with a handover note. A 413 shrinks the history.
-6. **Verification.** When the turn changed the project or ran something in
-   it (a file written, a command, a program, an install), the answer is not
-   final yet: it gets the request back and must check every requirement (and
-   those of any document the request refers to, such as a subject) against
-   the project, fixing what is missing. The turn ends only on
-   `Answer: [verified] ...`, or after `CHAT_MAX_CHECKS` (3) checks, flagged
-   as not verified. A question that only read files or searched the web ends
-   at once, and example code is never run to demonstrate an explanation.
-7. **Memory.** Once a turn ends it is compacted to (question, answer, tools used),
-   so a long conversation does not drag old observations along.
+2. **Call.** `make_llm(model)` (`llm/registry.py`) builds the client for the
+   model's provider. Generation stops on `<end_code>`, so the model cannot
+   invent an observation.
+3. **Extraction.** `extract_code` (`schemas/tools/tools_agent.py`) accepts a
+   Python block and several other tool-call formats, converted into Python;
+   every liberty taken is reported back to the model.
+4. **Execution.** The code runs in the sandbox; stdout, stderr, errors,
+   timeouts and truncation become the next observation.
+5. **Provider failures.** On a 429 the provider's next key is used; when a
+   provider is exhausted, the next model of the models file takes over with a
+   handover note. A 413 shrinks the history.
+6. **Verification.** When the turn changed the project or ran something, the
+   answer must check every requirement of the request (and of any document
+   it refers to) against the project, and fix what is missing. It ends on
+   `Answer: [verified] ...`, or after 3 checks, flagged as not verified.
+7. **Memory.** A finished turn is compacted to its question, answer and
+   tools used; the oldest turns that no longer fit become a short recap.
 
-Limits per turn (iterations, tokens, wall time) are in `schemas/tools/limits.py`
-(`CHAT_*`).
+Limits per turn (iterations, tokens, wall time) are in
+`schemas/tools/limits.py`.
 
 ## Tools
 
-`mcp_tools_workspace.py` is an MCP server rooted at the project directory; every
-path that resolves outside of it, symlinks included, is refused. Its tools run in
-the server's process, never in the sandbox.
+`mcp_tools_workspace.py` is an MCP server rooted at the project directory:
+every path that resolves outside of it, symlinks included, is refused. Its
+tools run in the server's process, never in the sandbox.
 
 | Tool | Effect |
 |------|--------|
-| `list_files(directory, pattern)` | files matching a glob, recursively |
-| `read_file(filepath, start_line, end_line)` | file with line numbers |
-| `write_file(filepath, content)` | create or overwrite a file |
-| `edit_file(filepath, old_str, new_str)` | replace one exact, unique string |
-| `delete_file(filepath, recursive)` | delete a file or a directory (`recursive=True` for a non-empty one) |
-| `search_code(pattern, file_pattern)` | regex search across the project |
-| `get_diff()` | `git diff` of the uncommitted changes |
-| `session_diff(filepath)` | diff of what alia itself changed since it started (new and deleted files included, works outside git) |
-| `web_search(query)` | DuckDuckGo results: title, URL, snippet |
-| `fetch_url(url)` | visible text of a web page |
-| `read_image(filepath, question)` | an image of the project (screenshot, diagram, photo of a subject) read by a vision model: its text copied exactly, then what it shows; the first of `VISION_MODELS` with a key and quota answers (network only) |
-| `history(date, query)` / `history_read(conversation_id)` | the conversations saved by alia (all projects), read only: to come back to one by its day or its subject |
-| `install_package(packages)` | pip install into alia's Python, after the user's approval (network only) |
-| `run_code(language, code, stdin, args, flags, files, timeout)` | compile and run a C, C++, Rust, Go, Java, JavaScript, Python or Bash program in a temporary directory, with CPU, file-size and (native code) memory limits; the build log, output, exit code or crash signal come back (not with `--restricted`, unless `--allow-shell`) |
-| `run_command(command)` | any shell command in the project; the user approves each step that runs a command (`run_command`, `subprocess`, `os.system`), unless `--allow-shell` or `/commands off` |
-| `diagnostics(filepath)` | errors and warnings of the file's checker: ruff/flake8, gcc/g++ `-fsyntax-only`, `cargo check`/rustc, `go vet`, javac, `node --check`, shellcheck/`bash -n`, JSON/TOML parsing. Run automatically after every step that edits files, its report appended to the Observation (`/diagnostics off` to stop) |
+| `list_files`, `read_file`, `search_code` | find, read (with line numbers) and regex-search the project's files |
+| `write_file`, `edit_file`, `delete_file` | create or overwrite, replace one exact unique string, delete |
+| `get_diff`, `session_diff` | `git diff` of the uncommitted changes; diff of what Friday changed since it started (works outside git) |
+| `run_command` | any shell command in the project, approved by the user unless `--allow-shell` or `/commands off` |
+| `run_code` | compile and run C, C++, Rust, Go, Java, JavaScript, Python or Bash in that language's own sandbox, with its own HOME and CPU, file-size and memory limits |
+| `diagnostics` | the file's checker (ruff, gcc, cargo check, go vet, javac, node, shellcheck...), also run after every edit |
+| `web_search`, `fetch_url` | DuckDuckGo results; the visible text of a page |
+| `read_image` | an image of the project read by a vision model: its text, then what it shows |
+| `history`, `history_read` | Friday's saved conversations, by day or subject |
+| `install_package` | pip install into Friday's Python, after approval |
 
-The sandbox can be tried without an LLM:
+The sandbox can be tried without a model:
 
 ```bash
 uv run sandbox                                                   # bare REPL
 uv run sandbox --mcp-stdio "python mcp_tools_workspace.py --root ."
 ```
 
-## Sandbox Design
+## Sandbox
 
-`src/sandbox/` (`core.py`, `security.py`, `namespace.py`, `mcp_bridge.py`, `cli.py`)
-implements `class Sandbox`, satisfying the shared `SandboxProtocol`:
-`execute(code) -> ExecutionResult`, `get_manual() -> str`, `close()`.
+`src/sandbox/` implements `Sandbox` (`execute(code) -> ExecutionResult`,
+`get_manual()`, `close()`).
 
-**Isolation choice: a fresh `multiprocessing.Process` per `execute()` call**, not
-in-process `exec()`. In-process execution makes a hard timeout and memory limit
-hard to enforce cleanly (you can't reliably interrupt arbitrary running Python from
-outside itself); a real OS process gives a real boundary — `SIGTERM` on timeout, a
-hard `RLIMIT_AS`/`RLIMIT_NPROC`/`RLIMIT_NOFILE` via `resource.setrlimit` — at the
-cost of having to carry state across calls explicitly. That state (the Python
-namespace) is serialized with `dill` (handles closures/functions `pickle` can't)
-and restored into the next process, which is how "variables persist between
-`execute()` calls" is implemented despite each call being a brand-new process.
+**A fresh `multiprocessing.Process` per `execute()`**, not in-process
+`exec()`: a real OS process gives a real boundary (`SIGTERM` on timeout,
+`RLIMIT_AS`/`RLIMIT_NPROC`/`RLIMIT_NOFILE`). Variables persist between calls
+because the namespace is serialized with `dill` and restored into the next
+process.
 
-**Security layers, all stdlib-only** (no `RestrictedPython` or similar, as
-required):
-- **Imports** — `_restricted_import` (`security.py`) replaces `__import__` with an
-  allowlist check (`SandboxConfig.authorized_imports`, supporting `"pkg.*"`
-  wildcards), and strips unauthorized submodules pulled in via `from x import y`.
-- **Filesystem** — `_restricted_open` wraps `open()`: normalizes `str`/`bytes`
-  paths and resolves them with `os.path.realpath` *before* comparing them against
-  `allowed_directories`, so a traversal like `<project>/../etc/passwd` can't escape
-  the allowlist. In alia the only allowed directory is the project, which is
-  also the worker's working directory.
-- **Network** — allowed in alia (`SandboxConfig.allow_network`). With
-  `--no-network`, `socket.socket` is replaced with a call that always raises, inside
-  the worker process only, and the audit hook refuses the socket events.
-- **Builtins** — the child's namespace only exposes an explicit allowlist of
-  builtins (`namespace.py`); dangerous ones (`eval`, `exec`, `compile`, `open`,
-  `__import__`, `input`, `breakpoint`, `globals`, `help`) are removed or
-  overridden.
-- **Attributes, checked at parse time** — the code is parsed with `ast` before
-  anything runs and rejected if it touches a dunder attribute (the classic
-  `().__class__.__bases__[0].__subclasses__()` route) or a frame/code attribute
-  (`gi_frame`, `f_back`, `f_globals`, `f_builtins`, `tb_frame`, ...). Walking frames
-  out of the `exec` frame is the other classic escape: it reaches the sandbox's own
-  frames, whose builtins are the real, unrestricted ones.
-- **Audit hook, the backstop** — the checks above work on names, but an authorized
-  module can still hand out a dangerous one as a plain attribute (`typing.sys`, for
-  instance, is the real `sys`). So right before the code runs, the worker installs a
-  `sys.addaudithook` hook, which cannot be removed afterwards. It sees what the
-  interpreter actually does, whatever object the code reached: every `open` (also
-  `os.open`, `pathlib`) must stay inside `allowed_directories` (plus the Python
-  install, so authorized modules can still be imported), and network
-  (`socket.connect`/`bind`/`getaddrinfo`, unless the network is allowed), process spawning (`os.system`,
-  `subprocess.Popen`, `os.exec*`, `os.posix_spawn`) and `ctypes` events are refused.
-- **Timeout / memory** — enforced by the parent (`p.join(timeout=...)`, then
-  `terminate()`/`kill()`) and by `resource.setrlimit(RLIMIT_AS, ...)` inside the
-  child, respectively.
-- **`KeyboardInterrupt`/`SystemExit`** — the worker only catches `Exception`, never
-  these two. A real Ctrl+C reaches the parent directly (same process group): the
-  current turn stops and the chat goes on. If generated code raises one itself, only the worker dies and the
-  observation reports that the sandbox process died, so the model cannot shut the
-  agent down.
+**Security layers, stdlib only:**
 
-**`final_answer(value)`** is injected into every sandbox namespace regardless of
-which MCP server is connected — it is *not* an MCP tool. It works by raising an
-internal `_FinalAnswer` exception that `execute()` catches and turns into
-`ExecutionResult.final_answer`.
+- **Imports**: `__import__` is replaced with an allowlist check (`"pkg.*"`
+  wildcards), submodules pulled in by `from x import y` included.
+- **Filesystem**: `open()` resolves paths with `os.path.realpath` before
+  comparing them to the allowed directories (in Friday, only the project), so
+  `../` cannot escape.
+- **Network**: allowed in Friday; with `--no-network`, `socket.socket` always
+  raises in the worker, and the audit hook refuses socket events.
+- **Builtins**: only an explicit allowlist (`eval`, `exec`, `compile`,
+  `open`, `__import__`, `globals`... removed or overridden).
+- **Attributes, at parse time**: code touching a dunder attribute or a frame
+  attribute (`f_back`, `f_globals`, `tb_frame`...) is rejected before it runs,
+  closing the classic `__subclasses__()` and frame-walking escapes.
+- **Audit hook, the backstop**: a `sys.addaudithook` hook, which cannot be
+  removed, sees what the interpreter really does, whatever object the code
+  reached (`typing.sys` is the real `sys`): every `open` stays inside the
+  allowed directories, and network, process spawning and `ctypes` are
+  refused.
+- **Timeout and memory**: enforced by the parent (`join`, then
+  `terminate`/`kill`) and by `setrlimit` in the child.
+- **`KeyboardInterrupt`/`SystemExit`** raised by generated code only kill the
+  worker; a real Ctrl+C stops the turn, not the chat.
 
-**MCP bridge** (`mcp_bridge.py`): the MCP client (`src/mcp_client.py`,
-`src/mcp_sync_client.py`) and its event loop live in the **parent** process, never
-in the sandboxed child — tool calls cross a `Queue` to a bridge thread in the
-parent, which is why MCP tool actions are *not* subject to the sandbox's own
-timeout (a tool like `run_command` can legitimately take longer than the code that
-called it). Each request/response pair is tagged with a `generation_nb` so a
-response arriving after its child was already killed on timeout can't be
-misrouted into the next call. Every tool from the connected server becomes a
-Python function in the sandbox namespace via `_make_tool_proxy`, with no tool name
-ever hardcoded — connecting a different MCP server changes the available
-functions and the generated manual (`get_manual()`) automatically.
+`final_answer(value)` is injected into every namespace (not an MCP tool): it
+raises an internal exception that `execute()` turns into the final answer.
 
-## Resources
+**MCP bridge** (`mcp_bridge.py`): the MCP client and its event loop live in
+the parent, never in the sandboxed child; tool calls cross a `Queue` to a
+bridge thread, so a long tool such as `run_command` is not bound by the
+sandbox timeout. Each request is tagged with a generation number, so a
+response arriving after its child was killed is never misrouted. Every tool
+of the connected server becomes a Python function in the namespace, and the
+manual follows: another MCP server changes both automatically.
 
-- [Sandbox design](https://www.youtube.com/watch?v=sL_syMmRkoU)
-- [`multiprocessing`](https://docs.python.org/3/library/multiprocessing.html) —
-  process isolation and IPC for the sandbox
-- [`pickle`](https://docs.python.org/3/library/pickle.html) /
-  [`dill`](https://pypi.org/project/dill/) — namespace persistence between
-  `execute()` calls
-- [Model Context Protocol](https://modelcontextprotocol.io/) — the protocol the
-  sandbox speaks to the tool server
+Resources: [sandbox design](https://www.youtube.com/watch?v=sL_syMmRkoU),
+[`multiprocessing`](https://docs.python.org/3/library/multiprocessing.html),
+[`dill`](https://pypi.org/project/dill/),
+[Model Context Protocol](https://modelcontextprotocol.io/).
 
-### Credits
+## Credits
 
-alia is maintained by **mobenais**. The sandbox (`src/sandbox/`), the MCP
+Friday is maintained by **mobenais**. The sandbox (`src/sandbox/`), the MCP
 client and the first version of the tool server were written by **bclairot**
-when the project, then named jarvis, was a two-person 42 project.
+for Agent Smith, the two-person 42 project Friday is built on.
 
 ### AI usage
 
@@ -255,14 +304,12 @@ where, as honestly as possible.
   checked which free-tier models answer with real API calls, wrote the
   benchmark scripts and the simulations of provider failures, and drafted
   the benchmark report from the measured data.
-- **Since then (mobenais).** Most of the code added after the 42 project
-  was written by Claude Code (Anthropic's coding assistant), directed by
-  mobenais: the voice (Piper, then XTTS with its warm-up bar, pauses,
-  pronunciations, streaming and direct playback), `/talk` (microphone,
-  Whisper, noise reduction, end-of-speech detection), the streamed answers,
-  Alia's persona and the prompt-injection guard, the handling of
-  explanation-only requests, the cleanup of the code comments, and
-  DOCUMENTATION.md. mobenais chose each feature and its behavior, tested it
-  on a real machine, reported what failed (Whisper mishearing the spoken
-  "point", XTTS humming on short sentences, the voice too slow to start),
-  and reviewed and committed every change.
+- **Since then (mobenais).** Most of the code added after the 42 project was
+  written by Claude Code (Anthropic's coding assistant), directed by
+  mobenais: the voices (Piper, XTTS, Kokoro, pronunciations, streaming and
+  direct playback), `/talk` (microphone, Whisper, noise reduction,
+  end-of-speech detection, cutting Friday off, push-to-talk), the streamed
+  answers, Friday's persona and the prompt-injection guard, the VS Code
+  extension, and DOCUMENTATION.md. mobenais chose each feature and its
+  behavior, tested it on a real machine, reported what failed, and reviewed
+  and committed every change.

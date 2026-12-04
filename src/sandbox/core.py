@@ -35,6 +35,7 @@ from schemas.contract_model import SandboxProtocol
 from src.mcp_client import MCPClient
 from src.mcp_sync_client import SyncMCPClient
 
+from .direct import SandboxDirectMixin
 from .mcp_bridge import SandboxMCPBridgeMixin
 from .namespace import SandboxNamespaceMixin
 from .security import SandboxSecurityMixin
@@ -48,6 +49,7 @@ class Sandbox(
     SandboxSecurityMixin,
     SandboxNamespaceMixin,
     SandboxMCPBridgeMixin,
+    SandboxDirectMixin,
     SandboxProtocol,
 ):
     """Isolated Python execution environment, wrapping an optional MCP client.

@@ -1,4 +1,4 @@
-"""alia: interactive coding chat on a project directory.
+"""friday: interactive coding chat on a project directory.
 
 The model reaches the project through the workspace MCP server, from the
 sandbox; API keys are read from the environment, never from the command
@@ -30,14 +30,17 @@ from schemas.tools.limits import (
     NETWORK_IMPORTS,
     WORKSPACE_MCP_SERVER,
 )
-from src import journal, speech
+from src import journal, latency, speech
 from src.chat_session import ChatSession
 from src.display_func import (
+    farewell,
+    greeting,
     show_answer,
     show_diff,
     show_error,
     show_turn_stats,
 )
+from src.voice_rewrite import rewriter
 
 try:
     import readline  # noqa: F401  (line editing and history in input())
@@ -50,14 +53,17 @@ HISTORY_SHOWN = 15
 HELP = """\
 /agent         mode agent: le modele lit et modifie les fichiers (defaut)
 /chat          mode chat: conversation sans outils (moins de tokens)
+/intense [on|off] gros projets : plan suivi, aucune limite, auto (sans accord)
+/adaptive [on|off] Claude selon la tache : haiku simple, sonnet moyen, opus complexe
 /check [on|off] verifie le resultat contre la demande avant de finir
+/rewrite [on|off] reformule chaque message court avant de l'envoyer
 /confirm [on|off] demande ton accord avant chaque etape de l'agent
 /commands [on|off] demande ton accord avant chaque commande systeme
 /allow [commande] liste ou ajoute une commande toujours autorisee
 /disallow commande retire une commande de la liste
 /diagnostics [on|off] erreurs du compilateur/linter apres chaque edition
 /voice [on|off] bascule la voix : lit les reponses, sauf le code
-/diff [chemin] ce que alia a modifie depuis le lancement
+/diff [chemin] ce que friday a modifie depuis le lancement
 /undo          annule les modifications de fichiers du dernier tour
 /history [mot] conversations passees, ou celles contenant un mot
 /resume n      reprend la conversation n de /history
@@ -66,13 +72,14 @@ HELP = """\
 /keys          position de la rotation des cles API par provider
 /tokens        tokens consommes et taille de l'historique
 /bench         rate limits par modele et modeles encore valides
+/latence       temps de reponse des derniers tours, etape par etape
 /clear         oublie la conversation
 /exit          quitte (ou Ctrl+D)
 Une ligne finissant par \\ continue sur la ligne suivante."""
 
 
 def parse_chat_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="alia")
+    parser = argparse.ArgumentParser(prog="friday")
     parser.add_argument("--root", type=Path, default=Path.cwd(),
                         help="project directory (default: current one)")
     parser.add_argument("--model-name", default=None)
@@ -87,14 +94,34 @@ def parse_chat_args() -> argparse.Namespace:
     parser.add_argument("--no-network", action="store_true",
                         help="cut the sandbox from the internet and drop "
                              "the web tools")
+    parser.add_argument("--no-rewrite", action="store_true",
+                        help="send each message as written, without "
+                             "rewriting it first")
+    parser.add_argument("--intense", action="store_true",
+                        help="start in intense mode, for big projects")
+    parser.add_argument("--adaptive", action="store_true",
+                        help="Claude by task: haiku for simple requests, "
+                             "sonnet for normal ones, opus for complex ones")
     parser.add_argument("--confirm", action="store_true",
                         help="ask before running each step of the agent")
     parser.add_argument("--no-voice", action="store_true",
                         help="do not read the final answers aloud")
+    parser.add_argument("--tts", choices=speech.ENGINES, default=None,
+                        help="voice engine: piper (fast, light), kokoro "
+                             "(light and natural, about 330 MB), xtts "
+                             "(the most natural, about 2 GB, slow), pocket "
+                             "or supertonic (to compare with kokoro); "
+                             "default: kokoro, piper where it is not "
+                             "installed")
     parser.add_argument("--plain", action="store_true",
                         help="line-based interface instead of the "
                              "full-screen one")
+    parser.add_argument("--stdio", action="store_true",
+                        help="JSON lines on stdin/stdout, for an editor "
+                             "extension (implies --no-voice)")
     args = parser.parse_args()
+    if args.tts is not None:
+        speech.set_engine(args.tts)
     if not args.root.is_dir():
         parser.error(f"--root: not a directory: {args.root}")
     if args.model_name is not None and args.model_name not in AUTHORIZED_LLM:
@@ -126,7 +153,7 @@ def workspace_command(root: Path, allow_shell: bool,
 
 def use_project_python(root: Path) -> None:
     """Put a Python with pytest first in PATH for the commands the agent
-    runs: the project's .venv when it has one, then alia's own Python.
+    runs: the project's .venv when it has one, then friday's own Python.
     Without it, `python` is missing and `pytest` is not installed."""
     bins = [root / name / "bin" for name in (".venv", "venv")
             if (root / name / "bin" / "python").exists()]
@@ -137,7 +164,7 @@ def use_project_python(root: Path) -> None:
 
 def sandbox_config(root: Path, allow_network: bool,
                    restricted: bool = False) -> SandboxConfig:
-    """Sandbox rooted at the directory alia was started from."""
+    """Sandbox rooted at the directory friday was started from."""
     config = SandboxConfig(
         max_execution_time_seconds=CHAT_SANDBOX_TIMEOUT_SECONDS,
         allowed_directories=[str(root)],
@@ -179,6 +206,24 @@ def approve_step(code: str) -> str | None:
     return "" if reply.lower() in ("n", "non", "no") else reply
 
 
+def adaptive_info(session: ChatSession) -> str:
+    """What /adaptive says after switching."""
+    if not session.adaptive:
+        return "mode adaptatif : off"
+    return ("mode adaptatif : on (Claude selon la tache : haiku simple, "
+            "sonnet moyen, opus complexe)")
+
+
+def intense_info(session: ChatSession) -> str:
+    """What /intense says after switching."""
+    if not session.intense:
+        return "mode intense : off (boucle normale)"
+    info = ("mode intense : on (aucune limite d'etapes, plan suivi, "
+            "verification poussee, beaucoup de tokens, auto : aucune "
+            "demande d'accord)")
+    return info if session.use_tools else info + " -- passe en /agent"
+
+
 def run_command(session: ChatSession, line: str) -> bool:
     """Handle a /command; return False when the user wants to quit."""
     name, _, arg = line.partition(" ")
@@ -190,10 +235,22 @@ def run_command(session: ChatSession, line: str) -> bool:
     elif name in ("/agent", "/chat"):
         session.use_tools = name == "/agent"
         print(f"mode {name[1:]}")
+    elif name == "/intense":
+        session.set_intense(not session.intense if arg not in ("on", "off")
+                            else arg == "on")
+        print(intense_info(session))
+    elif name == "/adaptive":
+        session.set_adaptive(not session.adaptive
+                             if arg not in ("on", "off") else arg == "on")
+        print(adaptive_info(session))
     elif name == "/check":
         if arg in ("on", "off"):
             session.check_work = arg == "on"
         print(f"verification : {'on' if session.check_work else 'off'}")
+    elif name == "/rewrite":
+        if arg in ("on", "off"):
+            session.rewrite = arg == "on"
+        print(f"reformulation : {'on' if session.rewrite else 'off'}")
     elif name == "/confirm":
         if arg in ("on", "off"):
             session.confirm_steps = arg == "on"
@@ -217,8 +274,11 @@ def run_command(session: ChatSession, line: str) -> bool:
             session.diagnostics = arg == "on"
         print(f"diagnostics : {'on' if session.diagnostics else 'off'}")
     elif name == "/voice":
-        session.voice = (not session.voice if arg not in ("on", "off")
-                         else arg == "on")
+        if arg in speech.ENGINES:
+            speech.set_engine(arg)
+        session.voice = (not session.voice if arg not in ("on", "off",
+                                                          *speech.ENGINES)
+                         else arg != "off")
         if session.voice:
             speech.warm_up()
             wait_for_voice()
@@ -245,8 +305,8 @@ def run_command(session: ChatSession, line: str) -> bool:
                 print(f"\n> {turn['question']}")
                 show_answer(turn["answer"])
             print(f"conversation reprise ({len(turns)} echanges)")
-    elif name == "/talk":
-        print("/talk : seulement dans l'interface plein ecran (sans --plain)")
+    elif name in ("/talk", "/ptt"):
+        print(f"{name} : seulement dans l'interface plein ecran (sans --plain)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")
@@ -273,6 +333,8 @@ def run_command(session: ChatSession, line: str) -> bool:
             index, total = session.rotator.position(provider.api_key_env)
             state = f"cle {index}/{total}" if total else "aucune cle"
             print(f"{provider.name:10} {state}")
+    elif name in ("/latence", "/latency"):
+        print(latency.report())
     elif name == "/bench":
         print(session.bench())
     elif name == "/tokens":
@@ -307,25 +369,31 @@ def wait_for_voice() -> None:
 
 def repl(session: ChatSession) -> None:
     mode = "agent" if session.use_tools else "chat"
-    print(f"alia sur {session.root} | {session.conf.model_name} | "
+    print(greeting())
+    print(f"friday sur {session.root} | {session.conf.model_name} | "
           f"mode {mode} | /help pour les commandes")
     wait_for_voice()
-    voice = speech.AnswerVoice(lambda: session.voice)
+    voice = speech.AnswerVoice(
+        lambda: session.voice,
+        rewriter(session.available_models, lambda: session.conf.model_name))
     session.on_answer = voice.heard
     while True:
         try:
             line = read_message(session.suggestion)
         except (EOFError, KeyboardInterrupt):
-            print()
+            print(f"\n{farewell()}")
             return
         if not line:
             continue
         if line.startswith("/"):
             if not run_command(session, line):
+                print(farewell())
                 return
             continue
         speech.stop()
+        latency.begin(spoken=False)
         answer = session.turn(line)
+        latency.mark("done")
         show_answer(answer)
         voice.done(answer, answer.startswith(("[provider error", "[turn ")))
         show_turn_stats(session.session_in, session.session_out,
@@ -333,13 +401,15 @@ def repl(session: ChatSession) -> None:
 
 
 def move_old_data() -> None:
-    """Move the data kept under jarvis's former name to alia's, once."""
+    """Move the data kept under a former name (alia, then jarvis before
+    it) to friday's, once."""
     config = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser()
     for base in (Path.home() / ".local" / "share", Path.home() / ".cache",
                  config):
-        old, new = base / "jarvis", base / "alia"
-        if old.is_dir() and not new.exists():
-            old.rename(new)
+        new = base / "friday"
+        for old in (base / "alia", base / "jarvis"):
+            if old.is_dir() and not new.exists():
+                old.rename(new)
 
 
 def main() -> None:
@@ -367,12 +437,20 @@ def main() -> None:
         )
         session = ChatSession(conf, args.root, use_tools=not args.no_tools)
         session.journal = journal.Journal(args.root)
+        session.preferred_model = args.model_name
+        session.set_intense(args.intense)
+        if args.adaptive:
+            session.set_adaptive(True)
         session.confirm_steps = args.confirm
+        session.rewrite = not args.no_rewrite
         session.confirm_commands = not args.allow_shell
-        session.voice = not args.no_voice
+        session.voice = not (args.no_voice or args.stdio)
         if session.voice:
             speech.warm_up()
-        if args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if args.stdio:
+            from .stdio import run_stdio
+            run_stdio(session)
+        elif args.plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
             session.approve = approve_step
             repl(session)
         else:

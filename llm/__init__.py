@@ -1,5 +1,6 @@
 """LLM layer: providers, registry and API key rotation."""
 
+from .claude_code import ClaudeCodeProvider
 from .provider import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TEMPERATURE,
@@ -15,15 +16,18 @@ from .registry import (
     spec_for_model,
 )
 from .rotator import TokenRotator
+from .speed import SpeedTracker
 from .usage import UsageTracker
 
 __all__ = [
+    "ClaudeCodeProvider",
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_TEMPERATURE",
     "PROVIDERS",
     "LLMProvider",
     "OpenAICompatibleProvider",
     "ProviderSpec",
+    "SpeedTracker",
     "TokenRotator",
     "UsageTracker",
     "default_model",

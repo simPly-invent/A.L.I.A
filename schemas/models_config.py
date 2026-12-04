@@ -1,5 +1,9 @@
 """Providers and models, read from `models.json` at the repository root.
 
+`models.json` lists the models served on this machine (Ollama), so friday
+runs fully offline; `models.remote.json` the hosted providers, chosen with
+FRIDAY_MODELS=remote (or FRIDAY_MODELS=<path> for another file).
+
 The file holds two flat maps — one endpoint URL and one model list per
 provider name — and the `ProviderConfig` objects the rest of the code uses
 are built from them. The key variables follow from the provider's name
@@ -10,13 +14,19 @@ edit: no provider is named in this module, in the registry or in the loop.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MODELS_FILE = PROJECT_ROOT / "models.json"
+MODELS_ENV = "FRIDAY_MODELS"
+MODEL_FILES = {"local": PROJECT_ROOT / "models.json",
+               "remote": PROJECT_ROOT / "models.remote.json"}
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+CLI_SCHEME = "claude-code:"
 
 
 class ProviderConfig(BaseModel):
@@ -32,6 +42,37 @@ class ProviderConfig(BaseModel):
     extra_payload: dict[str, Any] = Field(
         default_factory=dict,
         description="fields added to every request body of this provider")
+    model_payloads: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="fields added to the requests of one model, over "
+                    "extra_payload")
+    local: bool = Field(
+        False, description="served on this machine (Ollama, LM Studio, "
+                           "mlx_lm.server): no API key needed")
+    cli: bool = Field(
+        False, description="answered by the claude CLI (URL "
+                           "claude-code://cli): the user's Claude login, "
+                           "no API key")
+
+
+def models_file() -> Path:
+    """The models file FRIDAY_MODELS names: "local" (default), "remote",
+    or a path."""
+    choice = os.environ.get(MODELS_ENV, "").strip() or "local"
+    return MODEL_FILES.get(choice, Path(choice).expanduser())
+
+
+MODELS_FILE = models_file()
+
+
+def is_local_url(url: str) -> bool:
+    """True when `url` points to this machine."""
+    return urlparse(url).hostname in LOCAL_HOSTS
+
+
+def is_cli_url(url: str) -> bool:
+    """True for the Claude Code provider: claude-code://cli."""
+    return url.startswith(CLI_SCHEME)
 
 
 class ModelsConfig(BaseModel):
@@ -39,11 +80,26 @@ class ModelsConfig(BaseModel):
 
     api_urls: dict[str, str]
     models: dict[str, tuple[str, ...]]
-    extra_payload: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    extra_payload: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="fields added to the requests of a provider or of one "
+                    "model (model wins)")
     rate_limits: dict[str, dict[str, int]] = Field(
         default_factory=dict,
         description="per-minute limits of a provider or of one model "
                     "(model wins); unlisted ones are learned from 429s")
+    roles: dict[str, tuple[str, ...]] = Field(
+        default_factory=dict,
+        description="models for a side job, the first available one "
+                    "answers: intent (reads each message), fast (spoken "
+                    "general questions), vision (read_image), voice (code "
+                    "and tables said in words), transcript (fixes what Whisper "
+                    "heard), mentor (the /watch panel, tried first), verdict (judges "
+                    "whether a message is dumb, before the turn), recap "
+                    "(summarizes the turns dropped from the history), simple "
+                    "(easy requests, else fast), complex (hard requests, "
+                    "and the ladder a struggling turn climbs), ack (the "
+                    "phrase said while a spoken request starts)")
 
     @model_validator(mode="after")
     def check_providers_match(self) -> ModelsConfig:
@@ -54,11 +110,12 @@ class ModelsConfig(BaseModel):
             raise ValueError(
                 f"{MODELS_FILE.name}: no model for {sorted(missing_models)}, "
                 f"no api_url for {sorted(missing_urls)}")
-        unknown = set(self.extra_payload) - set(self.api_urls)
+        unknown = (set(self.extra_payload) - set(self.api_urls)
+                   - set(self.model_names))
         if unknown:
             raise ValueError(
                 f"{MODELS_FILE.name}: extra_payload for unknown provider(s) "
-                f"{sorted(unknown)}")
+                f"or model(s) {sorted(unknown)}")
         unknown = (set(self.rate_limits) - set(self.api_urls)
                    - set(self.model_names))
         if unknown:
@@ -74,6 +131,11 @@ class ModelsConfig(BaseModel):
         if empty:
             raise ValueError(f"{MODELS_FILE.name}: no model listed for "
                              f"{sorted(empty)}")
+        unknown = {model for models in self.roles.values()
+                   for model in models} - set(self.model_names)
+        if unknown:
+            raise ValueError(f"{MODELS_FILE.name}: roles name model(s) not "
+                             f"listed in models: {sorted(unknown)}")
         duplicates = [model for model in self.model_names
                       if self.model_names.count(model) > 1]
         if duplicates:
@@ -113,6 +175,12 @@ class ModelsConfig(BaseModel):
                 keys_env=f"{name.upper()}_API_KEYS",
                 models=self.models[name],
                 extra_payload=self.extra_payload.get(name, {}),
+                model_payloads={
+                    model: self.extra_payload[model]
+                    for model in self.models[name]
+                    if model in self.extra_payload},
+                local=is_local_url(api_url),
+                cli=is_cli_url(api_url),
             )
             for name, api_url in self.api_urls.items()
         )
@@ -137,3 +205,7 @@ MODELS_CONFIG = load_models_config()
 PROVIDERS: tuple[ProviderConfig, ...] = MODELS_CONFIG.providers
 AUTHORIZED_LLM: list[str] = MODELS_CONFIG.model_names
 MODEL_RATE_LIMITS: dict[str, dict[str, int]] = MODELS_CONFIG.model_limits
+ROLES: dict[str, tuple[str, ...]] = MODELS_CONFIG.roles
+# Every model runs on this machine (no key needed), but for the claude
+# CLI, which uses the user's own login.
+ALL_LOCAL = all(provider.local or provider.cli for provider in PROVIDERS)

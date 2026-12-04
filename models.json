@@ -1,67 +1,55 @@
 {
   "api_urls": {
-    "nvidia": "https://integrate.api.nvidia.com/v1/chat/completions",
-    "ollama": "https://ollama.com/v1/chat/completions",
-    "groq": "https://api.groq.com/openai/v1/chat/completions",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    "mistral": "https://api.mistral.ai/v1/chat/completions",
-    "openrouter": "https://openrouter.ai/api/v1/chat/completions"
+    "local": "http://localhost:11434/v1/chat/completions",
+    "claude": "claude-code://cli"
   },
   "models": {
-    "nvidia": [
-      "nvidia/nemotron-3-ultra-550b-a55b",
-      "nvidia/nemotron-3.5-super-vl-120b-a12b",
-      "nvidia/nemotron-3.5-lightning-30b-a3b"
+    "local": [
+      "ministral-3:3b-8k",
+      "qwen3.5:4b-8k",
+      "granite4.2:3b-8k"
     ],
-    "ollama": [
-      "gpt-oss:120b",
-      "nemotron-3-ultra",
-      "minimax-m3.1-flash",
-      "nemotron-3-super",
-      "gemma4:31b"
+    "claude": [
+      "claude-code:sonnet",
+      "claude-code:haiku",
+      "claude-code:opus"
+    ]
+  },
+  "roles": {
+    "vision": [
+      "ministral-3:3b-8k"
     ],
-    "groq": [
-      "qwen/qwen3.8-27b",
-      "openai/gpt-oss-120b",
-      "openai/gpt-oss-20b"
+    "voice": [
+      "qwen3.5:4b-8k",
+      "ministral-3:3b-8k",
+      "granite4.2:3b-8k"
     ],
-    "gemini": [
-      "gemini-3.8-flash",
-      "gemini-3.7-flash",
-      "gemini-3.6-flash",
-      "gemini-3.5-flash",
-      "gemini-3.5-flash-lite",
-      "gemini-3-flash-preview",
-      "gemini-3.1-flash-lite",
-      "gemma-4-31b-it",
-      "gemma-4-26b-a4b-it"
+    "transcript": [
+      "claude-code:haiku",
+      "qwen3.5:4b-8k",
+      "ministral-3:3b-8k"
     ],
-    "mistral": [
-      "codestral-2508",
-      "ministral-14b-2512",
-      "ministral-8b-2512",
-      "ministral-3b-2512"
+    "mentor": [
+      "claude-code:opus"
     ],
-    "openrouter": [
-      "nvidia/nemotron-3-ultra-550b-a55b:free",
-      "minimax/minimax-m3.1-flash:free",
-      "poolside/laguna-s-2.1:free",
-      "google/gemma-4-31b-it:free",
-      "nvidia/nemotron-3-super-120b-a12b:free",
-      "cohere/north-mini-code:free"
+    "ack": [
+      "claude-code:haiku"
+    ],
+    "complex": [
+      "claude-code:sonnet",
+      "claude-code:opus"
+    ],
+    "verdict": [
+      "qwen3.5:4b-8k",
+      "ministral-3:3b-8k"
     ]
   },
   "extra_payload": {
-    "groq": {
-      "tool_choice": "none"
-    }
-  },
-  "rate_limits": {
-    "nvidia": {
-      "rpm": 40
+    "qwen3.5:4b-8k": {
+      "reasoning_effort": "none"
     },
-    "openrouter": {
-      "rpm": 20
+    "granite4.2:3b-8k": {
+      "reasoning_effort": "none"
     }
   }
 }

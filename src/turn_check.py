@@ -3,11 +3,13 @@
 The model's word is not enough: weak models answer "done, tests pass"
 without having changed a file. Before an answer reaches the user, the
 checks below compare it with what really happened in the project (the
-files changed since the turn started, the tests run by alia itself).
+files changed since the turn started, the tests run by friday itself).
 Each problem found is sent back to the model as an observation, and the
 ReAct loop goes on, as after a failed step.
 
-Every check is deterministic and cheap; none calls the model.
+Every check is deterministic and cheap; none calls the model. What the
+request asks for (a change, a rename, tests left alone) comes from
+src/intent.py.
 """
 
 from __future__ import annotations
@@ -17,39 +19,9 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from .intent import Intent
 from .watcher import scan
 
-# Verbs asking for a change to the project (French and English).
-ACTION_RE = re.compile(
-    r"\b(?:corrig\w*|r[ée]par\w*|renomm\w*|impl[ée]ment\w*|[ée]cri[st]\w*"
-    r"|ajout\w*|cr[ée]{1,2}[rz]?|modifi\w*|supprim\w*|remplac\w*"
-    r"|refactor\w*|mets? [àa] jour|mettre [àa] jour|fix\w*|rename\w*"
-    r"|implement\w*|write|add|create|update|delete|remove|replace"
-    r"|change)\b", re.I)
-# "Comment la corriger ?": an action verb asked about, not asked for.
-HOW_TO_RE = re.compile(
-    r"\b(?:comment|how(?: to| do| can| should| would)?)\b[^.!?\n]{0,40}$",
-    re.I)
-# Verbs asking for a judgment of the project, not a change of it.
-REVIEW_RE = re.compile(
-    r"\b(?:check\w*|v[ée]rifi\w*|regard\w*|reli[st]\w*|relire|jug\w*"
-    r"|avis|analys\w*|[ée]valu\w*|inspect\w*|review\w*|qu'en penses"
-    r"|what do you think|look at)\b", re.I)
-FIX_RE = re.compile(r"\b(?:corrig\w*|r[ée]par\w*|fix\w*)\b", re.I)
-TESTS_ASKED_RE = re.compile(
-    r"\b(?:[ée]cri[st]\w*|ajout\w*|write|add)\b.{0,40}\btest", re.I)
-KEEP_TESTS_RE = re.compile(
-    r"(?:sans|ne)\s+(?:pas\s+)?(?:modifier|toucher|changer)\s+(?:aux|les)"
-    r"\s+tests|without\s+(?:changing|modifying|touching)\s+the\s+tests",
-    re.I)
-RENAME_RE = re.compile(
-    r"\b(?:renomm\w*|rename\w*)\s+[`'\"]?([A-Za-z_]\w*)[`'\"]?\s+"
-    r"(?:en|to|as)\s+[`'\"]?([A-Za-z_]\w*)", re.I)
-# A document the request implements: it must not change.
-REFERENCE_RE = re.compile(
-    r"\b(?:impl[ée]ment\w*|implement\w*|selon|d'apr[èe]s|suivant|following"
-    r"|according to|lis|read)\s+(?:le |la |l'|the )?[`'\"]?"
-    r"([\w./-]+\.(?:md|pdf|txt|rst))", re.I)
 DIFF_BLOCK_RE = re.compile(r"```diff\n(.*?)```", re.S)
 CODE_BLOCK_RE = re.compile(r"```.*?```", re.S)
 CODE_SUFFIXES = frozenset({
@@ -71,20 +43,10 @@ TEXT_SUFFIXES = CODE_SUFFIXES | {".txt", ".md", ".json", ".toml", ".cfg",
 # Shell tools whose job read_file does, and better.
 READ_FILE_DOES = re.compile(r"\b(?:pdftotext|unzip|zipinfo)\b")
 STEP_REPORT_FILES = 12
-
-
-def asks_change(request: str) -> bool:
-    """True when the request asks for a change of the project: an action
-    verb that is not part of a "how to" question."""
-    return any(HOW_TO_RE.search(request[:match.start()]) is None
-               for match in ACTION_RE.finditer(request))
-
-
-def asks_review(request: str) -> bool:
-    """True when the request asks for a judgment ("vérifie ce fichier",
-    "qu'en penses-tu ?") and for no change: the turn must not write."""
-    return (REVIEW_RE.search(request) is not None
-            and not asks_change(request))
+# A directory holding one of these is a Python project whose tests
+# friday may run; the home directory never is.
+TEST_PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg",
+                      "pytest.ini", "tox.ini", "conftest.py")
 
 
 def is_test_file(path: Path) -> bool:
@@ -121,6 +83,17 @@ def fingerprints(root: Path) -> dict[Path, str]:
     return hashes
 
 
+def is_test_project(root: Path) -> bool:
+    """Whether friday may run pytest at `root`: a Python project, not the
+    home directory (pytest there walks into ~/Library and fails)."""
+    try:
+        if root.resolve() == Path.home().resolve():
+            return False
+    except OSError:
+        return False
+    return any((root / name).is_file() for name in TEST_PROJECT_FILES)
+
+
 def read(path: Path) -> str | None:
     try:
         return path.read_text(errors="replace")
@@ -137,7 +110,7 @@ class TurnCheck:
         self.before = fingerprints(root)
         # The project after the last step, for each step's report.
         self.last = dict(self.before)
-        # True once alia ran the project's tests itself and they passed.
+        # True once friday ran the project's tests itself and they passed.
         self.tests_passed = False
 
     def changed(self) -> dict[Path, str]:
@@ -185,30 +158,33 @@ class TurnCheck:
     def relative(self, path: Path) -> str:
         return str(path.relative_to(self.root))
 
-    def problems(self, request: str, answer: str,
-                 run_tests: Callable[[], str | None]) -> list[str]:
+    def problems(self, request: str, intent: Intent, answer: str,
+                 run_tests: Callable[[], str | None],
+                 acted: bool = True) -> list[str]:
         """Every way `answer` does not match the facts, as messages for the
-        model. `run_tests` runs the project's tests and returns their
-        failing output, "" when they pass, None when they cannot run."""
-        changes = self.changed()
+        model; `intent` is what `request` asks for. `run_tests` runs the
+        project's tests and returns their failing output, "" when they
+        pass, None when they cannot run. Without `acted` (the turn wrote
+        nothing and ran nothing), files changed meanwhile were changed by
+        another program, and are not the turn's."""
+        changes = self.changed() if acted else {}
         found: list[str] = []
-        acting = asks_change(request)
-        if acting and not changes:
+        if intent.changes and not changes:
             found.append(
                 "The request asks for a change, but no file of the project "
                 "changed during this turn: make the change with write_file "
                 "/ edit_file. If no change is needed, answer again and say "
                 "why.")
         found += self.empty_files(changes)
-        found += self.protected_files(request, changes)
-        found += self.leftover_names(request)
+        found += self.protected_files(intent, changes)
+        found += self.leftover_names(intent)
         found += self.invented_diff(answer, changes)
         if changes and any(path.suffix == ".py" and is_test_file(path)
                            for path in scan(self.root)):
             failure = run_tests()
             self.tests_passed = failure == ""
             if failure:
-                found.append("alia ran the project's tests and they "
+                found.append("friday ran the project's tests and they "
                              f"fail:\n{failure}")
         asked, answered = language(request), language(answer)
         if asked and answered and asked != answered:
@@ -229,31 +205,31 @@ class TurnCheck:
         return [f"{', '.join(sorted(empty))} {verb} empty: write its "
                 "content, or delete it if it was a scratch file."]
 
-    def protected_files(self, request: str,
+    def protected_files(self, intent: Intent,
                         changes: dict[Path, str]) -> list[str]:
         """Files the request says to leave alone, yet changed."""
         modified = [path for path, kind in changes.items()
                     if kind != "created"]
         touched: list[tuple[Path, str]] = []
-        if KEEP_TESTS_RE.search(request):
+        if intent.keep_tests:
             touched += [(path, "the request says not to change the tests")
                         for path in modified if is_test_file(path)]
-        if TESTS_ASKED_RE.search(request) and not FIX_RE.search(request):
+        if intent.tests_only:
             touched += [(path, "you were asked to write tests, not to "
                          "change the code they test")
                         for path in modified if not is_test_file(path)
                         and path.suffix in CODE_SUFFIXES]
-        for name in REFERENCE_RE.findall(request):
+        for name in intent.references:
             touched += [(path, "it is the document the request implements")
                         for path in modified
                         if self.relative(path) == name.strip("./")]
         return [f"{self.relative(path)} was changed but {why}: put it back "
                 "as it was." for path, why in dict(touched).items()]
 
-    def leftover_names(self, request: str) -> list[str]:
+    def leftover_names(self, intent: Intent) -> list[str]:
         """For "rename A to B": the files still naming A."""
         found = []
-        for old, new in RENAME_RE.findall(request):
+        for old, new in intent.renames:
             word = re.compile(rf"\b{re.escape(old)}\b")
             files = sorted(self.relative(path) for path in scan(self.root)
                            if path.suffix in SEARCH_SUFFIXES
