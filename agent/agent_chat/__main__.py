@@ -108,8 +108,9 @@ def parse_chat_args() -> argparse.Namespace:
                         help="do not read the final answers aloud")
     parser.add_argument("--tts", choices=speech.ENGINES, default=None,
                         help="voice engine: piper (fast, light), kokoro "
-                             "(light and natural, about 330 MB) or xtts "
-                             "(the most natural, about 2 GB, slow); "
+                             "(light and natural, about 330 MB), xtts "
+                             "(the most natural, about 2 GB, slow), pocket "
+                             "or supertonic (to compare with kokoro); "
                              "default: kokoro, piper where it is not "
                              "installed")
     parser.add_argument("--plain", action="store_true",

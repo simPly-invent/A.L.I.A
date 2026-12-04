@@ -94,14 +94,16 @@ COMMANDS = [
     ("/confirm", "demande ton accord avant chaque etape (on|off)"),
     ("/commands", "demande ton accord avant chaque commande systeme (on|off)"),
     ("/diagnostics", "erreurs du compilateur apres chaque edition (on|off)"),
-    ("/tts", "choisir le moteur de voix : kokoro, piper, xtts"),
-    ("/voice", "voix on/off/piper/kokoro/xtts : lit les réponses à voix haute, "
-               "sauf le code"),
+    ("/tts", ("choisir le moteur de voix : kokoro, piper, xtts, pocket, "
+              "supertonic")),
+    ("/voice", ("voix on/off/piper/kokoro/xtts/pocket/supertonic : lit les "
+                "réponses à voix haute, sauf le code")),
     ("/allow", "liste ou ajoute une commande toujours autorisee"),
     ("/disallow", "retire une commande toujours autorisee"),
     ("/diff", "ce que friday a modifie depuis le lancement"),
     ("/watch", "mentor : commente tes modifications en direct (on|off)"),
     ("/talk", "conversation au micro, reponse quand tu te tais (on|off)"),
+    ("/ptt", "push-to-talk : /talk ecoute tant qu'espace est tenu (on|off)"),
     ("/undo", "annule les modifications de fichiers du dernier tour"),
     ("/history", "conversations passees, ou celles contenant un mot"),
     ("/resume", "reprend la conversation n de /history"),
@@ -1396,6 +1398,8 @@ class FridayApp(App[None]):
         clips = len(speech.clone_clips())
         engines = {
             "kokoro": "Kokoro  voix féminine (siwis), rapide",
+            "pocket": "Pocket TTS  voix féminine (estelle), à comparer",
+            "supertonic": "Supertonic  voix F1, à comparer (projet archivé)",
             "piper": "Piper   voix masculine (Pierre), très rapide",
             "xtts": ("XTTS    voix clonée "
                      f"({clips} fichier{'s' if clips > 1 else ''}), lente"

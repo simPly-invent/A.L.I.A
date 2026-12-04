@@ -282,7 +282,66 @@ def voiced_text() -> str:
     return " ".join(list(_voiced))
 
 
-ENGINES = ("piper", "xtts", "kokoro")
+ENGINES = ("piper", "xtts", "kokoro", "pocket", "supertonic")
+# Two engines to compare with Kokoro, chosen only on request.
+EXTRA_ENGINES = ("pocket", "supertonic")
+EXTRA_MODULES = {"pocket": "pocket_tts", "supertonic": "supertonic"}
+EXTRA_VOICES = {"pocket": "estelle", "supertonic": "F1"}
+POCKET_LANGUAGE = "french_24l"
+_extra: dict[str, Any] = {}
+_extra_errors: dict[str, str] = {}
+_extra_lock = threading.Lock()
+
+
+def extra_ready(engine: str) -> bool:
+    """`engine` (one of EXTRA_ENGINES) chosen, installed, and its loading
+    has not failed."""
+    return (os.environ.get(ENGINE_ENV, DEFAULT_ENGINE) == engine
+            and engine not in _extra_errors and audio_player() is not None
+            and importlib.util.find_spec(EXTRA_MODULES[engine]) is not None)
+
+
+def extra_model(engine: str) -> tuple[Any, Any]:
+    """The model of `engine` and its French voice, loaded once."""
+    with _extra_lock:
+        if engine not in _extra:
+            try:
+                quiet_libraries()
+                if engine == "pocket":
+                    from pocket_tts import TTSModel
+                    model = TTSModel.load_model(language=POCKET_LANGUAGE)
+                    voice = model.get_state_for_audio_prompt(
+                        EXTRA_VOICES[engine])
+                else:
+                    from supertonic import TTS
+                    model = TTS(auto_download=True)
+                    voice = model.get_voice_style(
+                        voice_name=EXTRA_VOICES[engine])
+                _extra[engine] = (model, voice)
+            except Exception as error:
+                _extra_errors[engine] = str(error)
+                raise
+        return _extra[engine]
+
+
+def extra_audio(engine: str, text: str) -> tuple[Any, int]:
+    """16-bit mono audio of `text` by `engine`, and its rate."""
+    import numpy as np
+    model, voice = extra_model(engine)
+    with _synth_lock:
+        if engine == "pocket":
+            wav = model.generate_audio(voice, text).numpy()
+        else:
+            wav, _ = model.synthesize(text=text, voice_style=voice, lang="fr")
+    samples = np.clip(np.asarray(wav).reshape(-1), -1.0, 1.0)
+    return (samples * 32767).astype(np.int16), int(model.sample_rate)
+
+
+def warm_extra(engine: str) -> None:
+    try:
+        extra_audio(engine, "Bonjour.")
+    except Exception:  # noqa: BLE001
+        return
 # The engines whose audio friday synthesizes and plays itself.
 NEURAL = ENGINES
 
@@ -302,6 +361,9 @@ def tts_command() -> str | None:
         return "xtts"
     if kokoro_ready():
         return "kokoro"
+    for engine in EXTRA_ENGINES:
+        if extra_ready(engine):
+            return engine
     if piper_ready():
         return "piper"
     return next((name for name in TTS_COMMANDS if shutil.which(name)), None)
@@ -570,6 +632,9 @@ def warm_up() -> None:
             threading.Thread(target=warm_xtts, daemon=True).start()
     elif kokoro_ready():
         threading.Thread(target=warm_kokoro, daemon=True).start()
+    elif any(map(extra_ready, EXTRA_ENGINES)):
+        threading.Thread(target=warm_extra, daemon=True,
+                         args=(os.environ[ENGINE_ENV],)).start()
     elif piper_ready():
         threading.Thread(target=warm_piper, daemon=True).start()
 
@@ -599,7 +664,7 @@ def warm_piper() -> None:
 
 
 def ack_file(engine: str, phrase: str) -> Path:
-    voice = {"xtts": xtts_voice(), "kokoro": KOKORO_VOICE,
+    voice = {**EXTRA_VOICES, "xtts": xtts_voice(), "kokoro": KOKORO_VOICE,
              "piper": f"{PIPER_VOICE}-{PIPER_SPEAKER}"}.get(engine, engine)
     digest = hashlib.sha1(f"{engine}|{voice}|{phrase}".encode())
     return ACK_DIR / f"{digest.hexdigest()[:16]}.wav"
@@ -1021,6 +1086,10 @@ def synthesize(engine: str, text: str) -> Iterator[tuple[Any, int, bool]]:
         if len(said):
             yield faded(tightened(said), XTTS_RATE), XTTS_RATE, False
         return
+    if engine in EXTRA_ENGINES:
+        samples, rate = extra_audio(engine, text)
+        yield samples, rate, True
+        return
     if engine == "kokoro":
         pipeline = kokoro_pipeline()
         with _synth_lock:
@@ -1047,7 +1116,7 @@ def pieces(engine: str, text: str, first: int = 0,
     if engine == "xtts":
         yield from xtts_pieces(text, first, alone)
         return
-    if engine == "kokoro":
+    if engine == "kokoro" or engine in EXTRA_ENGINES:
         start = 0
         for part in text.split(LONG_PAUSE):
             position = min(start + len(part) + 1, len(text))

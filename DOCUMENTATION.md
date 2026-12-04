@@ -503,6 +503,8 @@ for the agent's.
 | XTTS-v2 (`XTTS_VOICE`) | `FRIDAY_TTS=xtts` (`--tts xtts`, `/voice xtts`), on Apple Silicon with coqui-tts installed | natural, runs on the GPU (MPS), ~2 GB, non-commercial CPML license |
 | Kokoro-82M (`KOKORO_VOICE`, `ff_siwis`) | the default, on Apple Silicon (where it is installed) | light (~330 MB, Apache 2.0), natural, a woman's voice; about 1.5 s of CPU for 8 s of speech, so it starts at once; gets whole sentences and reads the colons and parentheses itself |
 | Piper (`PIPER_VOICE`) | `FRIDAY_TTS=piper` (`--tts piper`, `/voice piper`), where Kokoro is not installed, or if XTTS or Kokoro failed to load | fast, very stable, downloaded on first use |
+| Pocket TTS (`estelle`) | `FRIDAY_TTS=pocket` (`--tts pocket`, `/voice pocket`), on Apple Silicon | to compare with Kokoro; about real time in our two-sentence test; downloaded on first use |
+| Supertonic (`F1`) | `FRIDAY_TTS=supertonic` (`--tts supertonic`, `/voice supertonic`), on Apple Silicon | to compare with Kokoro; 1.5 to 1.8 times real time in the same test; downloaded on first use |
 | `say` / `espeak` | no Piper model or no audio player | system voices |
 
 `make voice` downloads the voices (and Whisper, see 9). The voice names are
@@ -764,10 +766,11 @@ once when listening starts.
 |---|---|
 | `FRIDAY_MODELS` | `local` (default, `models.json`), `remote` (`models.remote.json`) or a path |
 | `FRIDAY_TTS=piper` / `kokoro` / `xtts` | use Piper / Kokoro (the default) / XTTS |
-| `--tts piper` / `kokoro` / `xtts`, `/voice piper` / `kokoro` / `xtts` | the same choice, at launch / during the session (read again at each sentence) |
+| `--tts piper` / `kokoro` / `xtts` / `pocket` / `supertonic`, `/voice` with the same names | the same choice, at launch / during the session (read again at each sentence) |
 | `FRIDAY_VOICE` | system voice for `say` / `espeak` |
 | `FRIDAY_PIPER_DIR` | where Piper voices are stored |
 | `FRIDAY_MIC` | microphone for `/talk`, by (part of its) name |
+| `FRIDAY_PTT=on` | `/talk` starts in push-to-talk (`/ptt`) |
 | `FRIDAY_VOICE_DIR` | folder of .wav files (clean French speech, 20 to 90 s) whose voice XTTS clones instead of `XTTS_VOICE` (`~/.local/share/friday/voice`) |
 | `FRIDAY_STT=faster` | transcribe `/talk` with faster-whisper on the CPU, not mlx-whisper |
 | `FRIDAY_VERDICT_MODEL` | model judging whether a message is dumb (3.2); the `verdict` role by default, empty for none |
