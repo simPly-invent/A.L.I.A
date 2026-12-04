@@ -1,14 +1,13 @@
 #!/bin/sh
-# Installe friday : curl -fsSL https://raw.githubusercontent.com/simPly-invent/A.L.I.A/main/install.sh | sh
+# Installe friday : curl -fsSL https://raw.githubusercontent.com/simPly-invent/friday/main/install.sh | sh
 # Relancer la meme commande met a jour l'installation.
 set -eu
 
-REPO="${FRIDAY_REPO:-https://github.com/simPly-invent/A.L.I.A.git}"
+REPO="${FRIDAY_REPO:-https://github.com/simPly-invent/friday.git}"
 BRANCH="${FRIDAY_BRANCH:-main}"
 DIR="${FRIDAY_DIR:-$HOME/.friday}"
 BIN_DIR="$HOME/.local/bin"
 
-command -v curl -LsSf https://astral.sh/uv/install.sh | sh   
 command -v git >/dev/null 2>&1 || { echo "git est requis." >&2; exit 1; }
 
 if ! command -v uv >/dev/null 2>&1; then

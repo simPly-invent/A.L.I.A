@@ -6,7 +6,7 @@ the agent's steps, and the approval of each system command.
 
 ## Setup
 
-1. Install A.L.I.A (`make install` in its repository).
+1. Install Friday (`make install` in its repository).
 2. In the VS Code settings, set `friday.projectPath` to that repository's
    directory. The extension then runs
    `uv run --project <projectPath> --env-file <projectPath>/.env friday --stdio`.

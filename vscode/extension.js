@@ -53,7 +53,7 @@ class ChatView {
     const root = folder.uri.fsPath;
     const line = this.commandLine(root);
     if (!line) {
-      this.post({ type: "error", text: "Reglage friday.projectPath vide : indique le dossier du repo A.L.I.A." });
+      this.post({ type: "error", text: "Reglage friday.projectPath vide : indique le dossier du repo friday." });
       vscode.commands.executeCommand("workbench.action.openSettings", "friday.projectPath");
       return;
     }

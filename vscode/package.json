@@ -47,7 +47,7 @@
         "friday.projectPath": {
           "type": "string",
           "default": "",
-          "description": "Directory of the A.L.I.A repository (where pyproject.toml and .env are)."
+          "description": "Directory of the friday repository (where pyproject.toml and .env are)."
         },
         "friday.command": {
           "type": "string",
