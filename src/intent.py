@@ -236,7 +236,8 @@ SEARCH_RE = re.compile(
     r"|google\w*|search\w*|look\s+up|find)\b", re.I)
 # A question to explain or document something: read only too.
 EXPLAIN_RE = re.compile(
-    r"\b(?:expliqu\w*|c'est quoi|qu'est[- ]ce|comment (?:ça |ca )?"
+    r"\b(?:expliqu\w*|c'est quoi|qu'est[- ]ce|que fai[ts]\b|[àa] quoi sert"
+    r"|comment (?:ça |ca )?"
     r"(?:fonctionne|marche)|pourquoi|d[ée]fini\w*|docs?|documentation"
     r"|explain\w*|what (?:is|are|does)|how (?:does|do|to|can)|why)\b"
     # A "how" question: "comment ajouter un test ?"
@@ -278,10 +279,28 @@ PROJECT_RE = re.compile(
     r"|variable|m[ée]thode|method)\s+\w", re.I)
 
 
+# An action verb that is a name in the code, not an order: after "la
+# fonction", "the method"..., in backquotes or quotes, or called ("add(").
+CODE_NAME_BEFORE_RE = re.compile(
+    r"(?:\b(?:fonctions?|functions?|m[ée]thodes?|methods?|classes?"
+    r"|modules?|variables?|commandes?|commands?|outils?|tools?|champs?"
+    r"|fields?|attributs?|attributes?)\s+|[`'\"])$", re.I)
+CODE_NAME_AFTER_RE = re.compile(r"^(?:\(|[`'\"]|_\w|\.\w)")
+
+
+def code_name(request: str, match: re.Match[str]) -> bool:
+    """True when the word `match` found is a name in the code."""
+    before, after = request[:match.start()], request[match.end():]
+    return (CODE_NAME_BEFORE_RE.search(before) is not None
+            or CODE_NAME_AFTER_RE.match(after) is not None)
+
+
 def asks_change(request: str) -> bool:
     """True when the request asks for a change of the project: an action
-    verb that is not part of a "how to" question."""
+    verb that is neither a name in the code nor part of a "how to"
+    question."""
     return any(HOW_TO_RE.search(request[:match.start()]) is None
+               and not code_name(request, match)
                for match in ACTION_RE.finditer(request))
 
 
