@@ -14,7 +14,9 @@ speaks, the microphone is "guarding": only a voice clearly louder than
 usual, held for BARGE_SECONDS, that Whisper hears as words friday is not
 saying herself (her echo), cuts her off (on_barge); what follows is the
 next message. FRIDAY_BARGE=off mutes the microphone instead, so that
-friday is never cut off. Each piece is cleaned of the background noise
+friday is never cut off. In push-to-talk (`ptt`, /ptt or FRIDAY_PTT=on),
+only what is said while `held` counts, and the message is sent when it
+is let go, not after a silence. Each piece is cleaned of the background noise
 (fan, keyboard, room) before Whisper hears it, keeping the voice.
 """
 from __future__ import annotations
@@ -129,6 +131,8 @@ ECHO_MIN_LETTERS = 3
 # ECHO_RUN words in a row, in the order friday said them, are her voice
 # heard through the speakers: taken out of what the user says over her.
 ECHO_RUN = 3
+# Push-to-talk by default for /talk.
+PTT_ENV = "FRIDAY_PTT"
 # A trailing "point" or "point final" also sends the message.
 SEND_WORD = re.compile(r"[\s,.;:!?…-]*\bpoint(?:\s+final)?\W*$",
                        re.IGNORECASE)
@@ -263,6 +267,12 @@ def barge_enabled() -> bool:
         "off", "0", "false", "no", "non")
 
 
+def ptt_default() -> bool:
+    """Whether /talk starts in push-to-talk (PTT_ENV)."""
+    return os.environ.get(PTT_ENV, "").strip().lower() in (
+        "on", "1", "true", "yes", "oui")
+
+
 def echo_words(text: str) -> list[str]:
     """The words of `text` that tell an echo, lowercase and unaccented."""
     plain = unicodedata.normalize("NFKD", text.lower())
@@ -365,7 +375,11 @@ class Listener:
     `guarding` is set while friday thinks or speaks: speech then only
     counts once it cuts her off, on_barge getting what Whisper heard
     (`barged` until guarding ends); `echo_text` gives what she says, to
-    tell her own voice from the user's."""
+    tell her own voice from the user's.
+
+    With `ptt` (push-to-talk), speech only starts a piece while `held`;
+    letting go ends the piece being said, and the message is finished
+    once transcribed, whatever the silence."""
 
     def __init__(self, on_text: Callable[[str, bool], None],
                  on_barge: Callable[[str], None] | None = None,
@@ -378,6 +392,8 @@ class Listener:
         # The message began over friday: her voice is taken out of it.
         self.over_echo = False
         self.paused = False
+        self.ptt = False
+        self.held = False
         self.state = "loading"
         self.level = 0.0
         self.error = ""
@@ -559,14 +575,15 @@ class Listener:
                 pieces, text = self.heard
                 behind = pieces != self.pieces
                 self.state = "transcribing" if behind else "listening"
-                if (self.pieces and not behind
-                        and waited * block >= send_silence(text)):
+                done = (not self.held if self.ptt
+                        else waited * block >= send_silence(text))
+                if self.pieces and not behind and done:
                     if text:
                         self.ended_at = time.monotonic() - waited * block
                         self.on_text(text, True)
                     message = []
                     self.new_message()
-                if loud >= START_BLOCKS:
+                if loud >= START_BLOCKS and (self.held or not self.ptt):
                     piece, preroll, silent = preroll, [], 0
                     check_at = BARGE_SECONDS
                     self.state = "hearing"
@@ -577,7 +594,8 @@ class Listener:
                 check_at += BARGE_RECHECK_SECONDS
                 guard = not self.barge(piece, quiet)
                 guarded = guard
-            if (silent * block < END_SILENCE_SECONDS
+            let_go = self.ptt and not self.held
+            if (silent * block < END_SILENCE_SECONDS and not let_go
                     and len(piece) * block < MAX_PIECE_SECONDS):
                 continue
             if guard:  # not the user, or not over friday: dropped

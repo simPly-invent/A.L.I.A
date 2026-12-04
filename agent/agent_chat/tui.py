@@ -151,9 +151,17 @@ TALK_STATES = {
     "transcribing": ("transcription", PRIMARY),
     "paused": ("friday répond", MUTED),
     "guarding": ("friday répond · parle pour la couper", MUTED),
+    "waiting": ("espace pour parler", MUTED),
+    "pushing": ("friday répond · espace pour la couper", MUTED),
     "error": ("micro indisponible", ERROR),
 }
 TALK_LEVEL_WIDTH = 20
+# Push-to-talk: the terminal sends no key release, only the key again
+# while it is held (key repeat). Two spaces closer than this are a key
+# held; none for this long after, it was let go. A space alone, after
+# the one that opened the microphone, closes it (a tap: press to speak,
+# press again to send).
+PTT_REPEAT_SECONDS = 0.3
 # Under an answer cut off (Esc Esc, or spoken over in /talk).
 CUT_SHOWN = "coupée : la suite n'a pas été entendue"
 REVEAL_MIN_SECONDS = 0.05
@@ -302,6 +310,14 @@ class PromptInput(TextArea):
                          compact=True, soft_wrap=True, tab_behavior="focus")
         self.area = area
         self.history_index: int | None = None
+
+    def check_consume_key(self, key: str, character: str | None) -> bool:
+        """Space is left to the app's push_talk binding in /ptt: Textual
+        drops any binding whose key the focused text area would type,
+        priority or not."""
+        if key == "space" and self.app.check_action("push_talk", ()):
+            return False
+        return super().check_consume_key(key, character)
 
     async def _on_key(self, event: events.Key) -> None:
         area = self.area
@@ -714,6 +730,7 @@ class FridayApp(App[None]):
         Binding("ctrl+n", "command('/new')", show=False),
         Binding("ctrl+w", "toggle_watch", show=False, priority=True),
         Binding("ctrl+t", "command('/talk')", show=False, priority=True),
+        Binding("space", "push_talk", show=False, priority=True),
     ]
 
     def __init__(self, session: ChatSession) -> None:
@@ -739,6 +756,13 @@ class FridayApp(App[None]):
         self.overlay = False
         self.talk: listen.Listener | None = None
         self.talk_text = ""
+        # Push-to-talk (/ptt): whether /talk uses it, when the last space
+        # came, whether the space is held (key repeat), whether a space
+        # awaits to be told a tap from the first repeat.
+        self.talk_ptt = listen.ptt_default()
+        self.ptt_last = 0.0
+        self.ptt_holding = False
+        self.ptt_pending = False
         # The conversations /history listed last, for /resume.
         self.listed: list[Path] = []
         # A spoken answer being written as it is read (tick_reveal).
@@ -969,8 +993,10 @@ class FridayApp(App[None]):
             # While friday thinks or speaks, speaking over her cuts her
             # off (barge_in); FRIDAY_BARGE=off mutes the microphone.
             barge = listen.barge_enabled()
-            talk.paused = progress is not None or (active and not barge)
-            talk.guarding = active and barge
+            talk.paused = progress is not None or (
+                active and not barge and not talk.ptt)
+            talk.guarding = active and (barge or talk.ptt)
+            self.check_ptt_release(talk)
             if talk.state == "error":
                 self.notify(f"micro : {talk.error}", severity="error")
                 self.set_talk(False)
@@ -990,7 +1016,10 @@ class FridayApp(App[None]):
         """The /talk panel: the reactor beside the state and the
         microphone level, then the transcript and the keys."""
         state = ("paused" if talk.paused else
-                 "guarding" if talk.guarding and not talk.barged else
+                 ("pushing" if talk.ptt else "guarding")
+                 if talk.guarding and not talk.barged else
+                 "waiting" if talk.ptt and not talk.held
+                 and talk.state in ("listening", "hearing") else
                  talk.state)
         label, color = TALK_STATES[state]
         if speech.speaking():
@@ -1003,7 +1032,8 @@ class FridayApp(App[None]):
             level.append(f"   {talk.mic}", style=MUTED)
         beside = [Text(label, style=f"bold {color}"), level, Text()]
         view = Text()
-        active = state not in ("paused", "guarding") or speech.speaking()
+        active = (state not in ("paused", "guarding", "pushing", "waiting")
+                  or speech.speaking())
         for ray, text in zip(reactor(self.spinner_frame, color, active),
                              beside):
             view.append_text(ray)
@@ -1013,12 +1043,17 @@ class FridayApp(App[None]):
         view.append("\n")
         if self.talk_text:
             view.append(self.talk_text, style=TEXT)
+        elif talk.ptt:
+            view.append("tiens espace (ou appuie une fois) et parle, "
+                        "lâche (ou rappuie) pour envoyer", style=MUTED)
         else:
             view.append("parle, friday répond quand tu te tais",
                         style=MUTED)
         view.append("\n\n")
-        view.append_text(keys_hint(("ctrl+t", "quitter l'écoute"),
-                                   ("ctrl+p", "commands")))
+        keys = [("ctrl+t", "quitter l'écoute"), ("ctrl+p", "commands")]
+        if talk.ptt:
+            keys.insert(0, ("espace", "envoyer" if talk.held else "parler"))
+        view.append_text(keys_hint(*keys))
         return view
 
     def set_talk(self, on: bool) -> None:
@@ -1031,6 +1066,7 @@ class FridayApp(App[None]):
                 on_barge=lambda text: self.call_from_thread(
                     self.barge_in, text),
                 echo_text=speech.voiced_text)
+            self.talk.ptt = self.talk_ptt
             self.talk.start()
             if self.session.voice:
                 speech.speak(f"{greeting()} {TALK_GREETING}")
@@ -1038,6 +1074,54 @@ class FridayApp(App[None]):
             self.talk.stop()
             self.talk = None
         self.refresh_overlay()
+
+    def set_ptt(self, on: bool) -> None:
+        """Push-to-talk on or off (/ptt); on starts /talk."""
+        self.talk_ptt = on
+        self.ptt_holding = self.ptt_pending = False
+        if self.talk is not None:
+            self.talk.ptt, self.talk.held = on, False
+        elif on:
+            self.set_talk(True)
+        self.refresh_overlay()
+
+    def check_action(self, action: str,
+                     parameters: tuple[object, ...]) -> bool | None:
+        """Space is push-to-talk only in /talk with /ptt on and no dialog
+        open, otherwise a space typed."""
+        if action == "push_talk":
+            return (self.talk is not None and self.talk.ptt
+                    and len(self.screen_stack) == 1)
+        return True
+
+    def action_push_talk(self) -> None:
+        """Space in push-to-talk: the first opens the microphone (and cuts
+        friday off); held, its repeats keep it open; let go, or a second
+        tap, sends what was said (check_ptt_release)."""
+        talk = self.talk
+        if talk is None:
+            return
+        self.ptt_last = time.monotonic()
+        if not talk.held:
+            self.ptt_holding = self.ptt_pending = False
+            talk.held = True
+            if self.busy or speech.speaking():
+                talk.barged = talk.over_echo = True
+                self.cut_off()
+        elif self.ptt_pending:
+            self.ptt_pending, self.ptt_holding = False, True
+        elif not self.ptt_holding:
+            self.ptt_pending = True
+        self.refresh_overlay()
+
+    def check_ptt_release(self, talk: listen.Listener) -> None:
+        """Let go: no space for PTT_REPEAT_SECONDS after a held one, or
+        after a second tap."""
+        if not (talk.held and (self.ptt_holding or self.ptt_pending)):
+            return
+        if time.monotonic() - self.ptt_last >= PTT_REPEAT_SECONDS:
+            talk.held = False
+            self.ptt_holding = self.ptt_pending = False
 
     def heard(self, text: str, finished: bool) -> None:
         """The message said so far in /talk, transcribed again after each
@@ -1151,8 +1235,17 @@ class FridayApp(App[None]):
         if name == "/talk":
             on = self.talk is None if arg not in ("on", "off") else arg == "on"
             self.set_talk(on)
-            self.notify("écoute : on, friday répond quand tu te tais" if on
-                        else "écoute : off")
+            self.notify(("écoute : on, espace pour parler" if self.talk_ptt
+                         else "écoute : on, friday répond quand tu te tais")
+                        if on else "écoute : off")
+            return
+        if name == "/ptt":
+            on = (not self.talk_ptt if arg not in ("on", "off")
+                  else arg == "on")
+            self.set_ptt(on)
+            self.notify("push-to-talk : on, tiens espace pour parler" if on
+                        else "push-to-talk : off, friday répond quand tu "
+                             "te tais")
             return
         if self.busy:
             self.notify("attends la fin du tour (esc pour interrompre)",

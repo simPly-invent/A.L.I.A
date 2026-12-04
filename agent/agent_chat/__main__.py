@@ -304,8 +304,8 @@ def run_command(session: ChatSession, line: str) -> bool:
                 print(f"\n> {turn['question']}")
                 show_answer(turn["answer"])
             print(f"conversation reprise ({len(turns)} echanges)")
-    elif name == "/talk":
-        print("/talk : seulement dans l'interface plein ecran (sans --plain)")
+    elif name in ("/talk", "/ptt"):
+        print(f"{name} : seulement dans l'interface plein ecran (sans --plain)")
     elif name == "/diff":
         result = session.conf.sandbox.execute(
             f"print(session_diff(filepath={arg or None!r}))")

@@ -716,6 +716,18 @@ microphone ─► blocks (30 ms) ─► voice activity ─► pieces ─┐
    back. A sentence that merely contains "au revoir" is a normal message;
    one that is only a hesitation ("Hmm.", `FILLER`) is not sent.
 
+9. **Push-to-talk.** `/ptt` (or `FRIDAY_PTT=on`) sets `Listener.ptt`:
+   speech starts a piece only while `Listener.held`, and the message is
+   finished when it is let go (the piece being said ends at once), as soon
+   as its transcription is up to date, whatever the silence. The terminal
+   sends no key release, only Space again while it is held (key repeat):
+   `FridayApp.action_push_talk` sets `held` on the first Space and cuts
+   friday off if she thinks or speaks; `check_ptt_release`, at each tick,
+   lets go `PTT_REPEAT_SECONDS` (0.3 s) after the last repeat, or after a
+   second tap. The microphone stays open while friday speaks (she is cut
+   off only by Space), and Space is a normal key outside `/talk`, or in a
+   dialog.
+
 Whisper (`STT_MODEL = "small"`, int8 on the CPU) runs locally: nothing said
 leaves the machine. The model and the noise reduction are loaded and run
 once when listening starts.
