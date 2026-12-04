@@ -352,6 +352,10 @@ class AgentLoop:
         """Seconds left before the deadline, output margin included."""
         return self.deadline_at - time.monotonic()
 
+    def fallback_pool(self, models: list[str]) -> list[str]:
+        """The models a turn may fall back to: all of them by default."""
+        return models
+
     def handle_unavailable(self, status: int | str,
                            response: httpx.Response | None = None) -> None:
         """Try the next key, then wait or switch model; raise when stuck."""
@@ -383,15 +387,16 @@ class AgentLoop:
         self.exhausted.append(f"{model} ({status})")
         self.mark_down(model, status, response)
         self.fallback_models = [m for m in self.fallback_models
-                                if m in self.available_models()]
+                                if m in self.fallback_pool(
+                                    self.available_models())]
         if (not self.fallback_models and not NO_FALLBACK and not self.paused
                 and PAUSE_BEFORE_ABORT_SECONDS > 0
                 and self.time_left() > PAUSE_BEFORE_ABORT_SECONDS):
             self.paused = True
             show_pause(PAUSE_BEFORE_ABORT_SECONDS)
             pause(PAUSE_BEFORE_ABORT_SECONDS)
-            self.fallback_models = self.speed.rank(
-                self.available_models() or list(AUTHORIZED_LLM))
+            self.fallback_models = self.speed.rank(self.fallback_pool(
+                self.available_models() or list(AUTHORIZED_LLM)))
         if not self.fallback_models:
             raise NoModelAvailableError(self.exhausted)
         self.switch_model(self.fallback_models.pop(0))
