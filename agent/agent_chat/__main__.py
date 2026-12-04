@@ -375,7 +375,7 @@ def repl(session: ChatSession) -> None:
     wait_for_voice()
     voice = speech.AnswerVoice(
         lambda: session.voice,
-        rewriter(session.available_models, lambda: session.conf.model_name))
+        rewriter(session.side_models, lambda: session.conf.model_name))
     session.on_answer = voice.heard
     while True:
         try:

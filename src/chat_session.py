@@ -60,6 +60,7 @@ from .agent_loop import (
     AgentLoop,
     compact_manual,
     format_observation,
+    provider_name,
     truncate_history,
 )
 from .command_allowlist import (
@@ -153,6 +154,8 @@ READ_TOOLS = frozenset({
     "read_file", "list_files", "search_code", "get_diff", "session_diff",
     "diagnostics", "web_search", "fetch_url", "read_image", "history",
     "history_read"})
+# The provider of the models served on this machine (models.json).
+LOCAL_PROVIDER = "local"
 EMPTY_CODE_MESSAGE = (
     "Not run: your ```py block was empty. Put the call itself inside the "
     "block, e.g.\n```py\nprint(read_file(\"main.py\"))\n```"
@@ -652,7 +655,7 @@ class ChatSession(AgentLoop):
         if not self.recap_pending or (self.recap_thread is not None
                                       and self.recap_thread.is_alive()):
             return
-        model = recap_model(self.available_models(), self.conf.model_name)
+        model = recap_model(self.side_models(), self.conf.model_name)
         if model is None:
             with self.recap_lock:
                 self.recap_pending = []
@@ -846,7 +849,7 @@ class ChatSession(AgentLoop):
         waits for it. The intent model reads it with the last exchange for
         context, the keyword patterns when it cannot answer; `rewrite`
         asks it for the message rewritten too."""
-        model = intent_model(self.available_models())
+        model = intent_model(self.side_models())
         context = self.history[-2:]
         outcome: dict[str, Intent] = {}
         tokens = [0, 0]
@@ -881,7 +884,7 @@ class ChatSession(AgentLoop):
         """Start the verdict model on `text` in a helper thread (it runs
         alongside the intent model); the call returned waits for it and
         sets verdict_note, "" when no model judged it."""
-        model = verdict_model(self.available_models())
+        model = verdict_model(self.side_models())
         context = self.history[-2:]
         outcome: dict[str, object] = {}
 
@@ -920,13 +923,18 @@ class ChatSession(AgentLoop):
         available = self.available_models()
         if not self.profile.strongest_first:
             available = self.speed.rank(available)
-        model = (self.preferred_model if self.preferred_model is not None
-                 and (self.preferred_model in available or not available)
-                 else available[0] if available else self.conf.model_name)
+        # A model chosen by hand is tried again each turn, even after it
+        # failed: the turn never moves to another provider on its own.
+        if self.preferred_model is not None:
+            model = self.preferred_model
+            self.down_until.pop(model, None)
+        else:
+            model = available[0] if available else self.conf.model_name
         fast = (os.environ[FAST_MODEL_ENV] if FAST_MODEL_ENV in os.environ
                 else next((name for name in ROLES.get("fast", ())
                            if name in available), None))
-        if self.spoken and fast in available and self.intent.general:
+        if (self.spoken and fast in self.fallback_pool(available)
+                and self.intent.general):
             model = fast
         intent = (self.intent if self.intent.source == "model"
                   else pattern_intent(text))
@@ -948,7 +956,30 @@ class ChatSession(AgentLoop):
         self.exhausted = []
         self.paused = False
         self.fallback_models = [] if NO_FALLBACK else [
-            model for model in available if model != self.conf.model_name]
+            model for model in self.fallback_pool(available)
+            if model != self.conf.model_name]
+
+    def fallback_pool(self, models: list[str]) -> list[str]:
+        """With a model chosen by hand, only the models of its provider: a
+        local model never falls back to a hosted one (Claude), even in
+        /talk or /ptt."""
+        if self.preferred_model is None:
+            return models
+        provider = provider_name(self.preferred_model)
+        return [model for model in models
+                if provider_name(model) == provider]
+
+    def side_models(self) -> list[str]:
+        """The models the side tasks (intent, verdict, recap, transcript,
+        spoken acknowledgment, voice rewrite) may use: with a model chosen
+        by hand, only those of its provider, and a local one alone: on a
+        small machine, a second local model would push it out of memory,
+        to be loaded again for every turn."""
+        pool = self.fallback_pool(self.available_models())
+        chosen = self.preferred_model
+        if chosen in pool and provider_name(chosen) == LOCAL_PROVIDER:
+            return [chosen]
+        return pool
 
     def routes(self) -> bool:
         """The turn's model may follow the request's level: no model was
@@ -1010,7 +1041,7 @@ class ChatSession(AgentLoop):
         """`heard`, a /talk transcript, with Whisper's slips fixed by the
         transcript model (src/transcript.py); None when unchanged, or when
         the intent model, which rewrites it anyway, can answer."""
-        available = self.available_models()
+        available = self.side_models()
         if intent_model(available) is not None:
             return None
         model = transcript_model(available, self.conf.model_name)

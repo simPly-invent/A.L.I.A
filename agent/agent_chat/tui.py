@@ -792,7 +792,7 @@ class FridayApp(App[None]):
         session.approve = self.approve_step
         self.voice = speech.AnswerVoice(
             lambda: session.voice,
-            rewriter(session.available_models,
+            rewriter(session.side_models,
                      lambda: session.conf.model_name))
         session.on_answer = self.voice.heard
 
@@ -1564,7 +1564,7 @@ class FridayApp(App[None]):
         """Have the acknowledgment of `text` written and synthesized, as
         the turn begun at `started` sends its first request."""
         session = self.session
-        model = ack_model(session.available_models())
+        model = ack_model(session.side_models())
         if model is None:
             return
         phrase, tokens_in, tokens_out = write_ack(
