@@ -43,8 +43,9 @@ natural spoken reply that shows it heard this particular request and is \
 getting to it, not a title or a label.
 
 Rules: 2 to 5 words, in French (in another language only when the whole \
-message is clearly written in it), casual and warm, to the user with \
-"tu". Name the subject, or what Friday is about to do with it, the way \
+message is clearly written in it), dry and sarcastic, deadpan, to the \
+user with "tu": a weary aside, a mock compliment or a pointed remark on \
+this request, never rude, never a refusal. Name the subject, or what Friday is about to do with it, the way \
 it would come out in a real conversation: an interjection, a short \
 remark on the request, or straight to the point; avoid "ok" and "je \
 regarde", which turn robotic once repeated. Do not answer the question, give no \
@@ -75,7 +76,7 @@ def clean(text: str) -> str | None:
     words = [word for word in text.split() if re.search(r"\w", word)]
     if not text or len(text) > MAX_CHARS or len(words) > MAX_WORDS:
         return None
-    if text[-1] not in ".!…":
+    if text[-1] not in ".!?…":
         text += "."
     return text
 
