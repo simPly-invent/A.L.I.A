@@ -256,6 +256,13 @@ READ_SHARE_BEFORE_END = 0.9
 WRITE_WAIT_SECONDS = 0.005
 
 _lock = threading.Lock()
+# PortAudio is not thread-safe: the voice's output stream and the
+# listener's microphone are opened and closed one at a time, and the
+# device list is read again (Pa_Terminate, which frees every stream)
+# only while no output stream plays; otherwise the voice writes into
+# freed memory and the process crashes (SIGSEGV, heap corruption).
+portaudio_lock = threading.Lock()
+_outputs = 0  # output streams open
 _player: subprocess.Popen[bytes] | None = None
 # The acknowledgment being said, if any.
 _ack: subprocess.Popen[bytes] | None = None
@@ -1275,13 +1282,17 @@ def read_aloud(engine: str, texts: queue.Queue[Text | None], generation: int,
     first = ready.get()
     if first is None or not after_ack(generation):
         return
+    global _outputs
     try:
         import sounddevice
-        # A large buffer: while XTTS and Whisper load the computer, a small
-        # one runs dry, and the voice crackles.
-        output = sounddevice.RawOutputStream(samplerate=first[1], channels=1,
-                                             dtype="int16", latency="high")
-        output.start()
+        with portaudio_lock:
+            # A large buffer: while XTTS and Whisper load the computer, a
+            # small one runs dry, and the voice crackles.
+            output = sounddevice.RawOutputStream(
+                samplerate=first[1], channels=1, dtype="int16",
+                latency="high")
+            output.start()
+            _outputs += 1
     except Exception:  # noqa: BLE001
         play_files(first, ready, generation, on_progress)
         return
@@ -1302,7 +1313,20 @@ def read_aloud(engine: str, texts: queue.Queue[Text | None], generation: int,
     except Exception:  # noqa: BLE001
         return
     finally:
-        output.close()
+        with portaudio_lock:
+            output.close()
+            _outputs -= 1
+
+
+def refresh_devices() -> None:
+    """Read the sound devices again, to see one connected or gone since;
+    skipped while the voice plays (Pa_Terminate would free its stream).
+    The caller holds portaudio_lock."""
+    if _outputs:
+        return
+    import sounddevice
+    sounddevice._terminate()
+    sounddevice._initialize()
 
 
 def write(output: Any, data: bytes, generation: int) -> bool:

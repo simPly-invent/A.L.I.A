@@ -29,6 +29,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import cache
 from typing import Any
@@ -156,12 +157,14 @@ def silent_stderr() -> Iterator[None]:
 def microphones(skip: set[str]) -> list[tuple[int, str]]:
     """The input devices to try, best first: the one FRIDAY_MIC names,
     the AirPods with FRIDAY_HEADSET_MIC=on, the Mac's own, the system's
-    default. The device list is read again,
-    so that a device connected or gone since is seen."""
+    default. The device list is read again, so that a device connected
+    or gone since is seen, unless the voice plays. The caller holds
+    speech.portaudio_lock."""
     import sounddevice
+
+    from .speech import refresh_devices
     with silent_stderr():
-        sounddevice._terminate()
-        sounddevice._initialize()
+        refresh_devices()
     inputs = [(index, device["name"])
               for index, device in enumerate(sounddevice.query_devices())
               if device["max_input_channels"] > 0
@@ -201,10 +204,22 @@ def whisper_model() -> Any:
     return model
 
 
-@cache
+# Whisper runs on this one thread only: MLX keeps its Metal state per
+# thread, and the model used from several (warm-up, transcription,
+# barge-in check), even one at a time, corrupts memory and crashes the
+# process (EXC_BREAKPOINT in libmlx). One worker also serializes the
+# barge-in check and the message's transcription, which may ask at once.
+_whisper = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+
+
 def warm_listening() -> None:
     """The model that transcribes the microphone, loaded and warmed up
     (downloaded the first time)."""
+    _whisper.submit(warm_listening_now).result()
+
+
+@cache
+def warm_listening_now() -> None:
     if not use_mlx():
         whisper_model()
         return
@@ -323,14 +338,8 @@ def echoes(heard: str, said: str) -> bool:
     return sum(word in known for word in words) >= ECHO_SHARE * len(words)
 
 
-# Whisper hears one piece at a time: the barge-in check and the message's
-# transcription may ask at once.
-_whisper_lock = threading.Lock()
-
-
 def transcribe(audio: Any) -> str:
-    with _whisper_lock:
-        return transcribe_now(audio)
+    return _whisper.submit(transcribe_now, audio).result()
 
 
 def transcribe_now(audio: Any) -> str:
@@ -434,7 +443,8 @@ class Listener:
                 try:
                     self.listen()
                 finally:
-                    with silent_stderr():
+                    from .speech import portaudio_lock
+                    with portaudio_lock, silent_stderr():
                         stream.close()
                     while not self.blocks.empty():
                         self.blocks.get_nowait()
@@ -445,19 +455,22 @@ class Listener:
     def open(self) -> Any:
         """Open the best microphone that opens at all."""
         import sounddevice
-        for device, name in microphones(self.silent_mics):
-            try:
-                with silent_stderr():
-                    stream = sounddevice.InputStream(
-                        device=device, samplerate=SAMPLE_RATE, channels=1,
-                        dtype="float32",
-                        blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),
-                        callback=self.record)
-                    stream.start()
-            except Exception:  # noqa: BLE001, S112
-                continue
-            self.mic, self.state = name, "opening"
-            return stream
+
+        from .speech import portaudio_lock
+        with portaudio_lock:
+            for device, name in microphones(self.silent_mics):
+                try:
+                    with silent_stderr():
+                        stream = sounddevice.InputStream(
+                            device=device, samplerate=SAMPLE_RATE,
+                            channels=1, dtype="float32",
+                            blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),
+                            callback=self.record)
+                        stream.start()
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                self.mic, self.state = name, "opening"
+                return stream
         raise RuntimeError("aucun micro disponible")
 
     def record(self, data: Any, frames: int, when: Any, status: Any) -> None:
